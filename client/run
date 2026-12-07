@@ -25,7 +25,8 @@ import subprocess
 import sys
 import time
 
-# Keep in step with tailnod/__init__.py (a test checks this).
+# Bump only when the client (this file or install.sh.in) changes; the hub reads it
+# to tell clients they are current. Never above tailnod/__init__.py (a test checks).
 VERSION = "0.2.1"
 VERSION_RE = re.compile(r"[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}")  # ASCII digits only
 CONFIG_PATH = "/etc/tailnod/client.json"

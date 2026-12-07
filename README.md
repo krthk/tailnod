@@ -268,14 +268,17 @@ python3 -m unittest discover -s tests -v
 shellcheck -s bash client/install.sh.in install-hub.sh
 ```
 
-Python standard library only. The version lives in `tailnod/__init__.py` and
-`client/run` (a test keeps them equal); `tailnod-hub --version` and
-`nod --version` print it. Changes are listed in [CHANGELOG.md](CHANGELOG.md).
+Python standard library only. The hub's version is in `tailnod/__init__.py`;
+the client's is `VERSION` in `client/run`, bumped only when the client
+(`client/run` or `client/install.sh.in`) changes, and never above the hub's. A
+hub-only release therefore doesn't tell clients to upgrade. `tailnod-hub
+--version` and `nod --version` print them. Changes are listed in
+[CHANGELOG.md](CHANGELOG.md).
 
 `MIN_CLIENT_VERSION` in `tailnod/hub.py` stays `None` unless a release fixes a
 client-side security problem; then set it to that release, so older clients
 must be upgraded before they can create requests. A test keeps it at or below
-the release version. The `/v1` API only grows: new fields are optional, the
+the client version. The `/v1` API only grows: new fields are optional, the
 hub accepts any client at or above the floor, and clients newer than the hub
 are accepted (so rolling the hub back is safe).
 

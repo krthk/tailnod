@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.2 (2026-12-06), hub only
+
+- The hub registers its chat commands (`/pending`, `/hosts`) with Telegram at
+  startup, scoped to the approver's private chat, so they appear in the
+  bot's command menu. Retried until Telegram is reachable.
+- "Latest client" is now the version of the client file the hub serves, not
+  the hub's own version. The client stays at 0.2.1: no client upgrade, and no
+  update notices, for this release.
+
 ## 0.2.1 (2026-12-06)
 
 - Clients report their version (`X-Tailnod-Client`), including right after an

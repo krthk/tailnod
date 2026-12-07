@@ -137,6 +137,13 @@ class Bot:
                 return
             raise
 
+    def set_commands(self, commands: list[tuple[str, str]], chat_id: int) -> None:
+        """Show these commands in the menu of one private chat only (BotCommandScopeChat)."""
+        self.call("setMyCommands", {
+            "commands": [{"command": name, "description": desc} for name, desc in commands],
+            "scope": {"type": "chat", "chat_id": chat_id},
+        }, timeout=10)
+
     def answer_callback(self, callback_id: str, text: str = "", alert: bool = False) -> None:
         self.call("answerCallbackQuery", {"callback_query_id": callback_id, "text": text[:190], "show_alert": alert}, timeout=10)
 

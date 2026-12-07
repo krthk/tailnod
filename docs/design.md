@@ -1,6 +1,6 @@
 # tailnod design
 
-Status: v3.2, revised after review rounds 1–11 (Gemini 4 Neon); implemented and released (0.2.1). The client command is `nod`.
+Status: v3.2, revised after review rounds 1–11 (Gemini 4 Neon); implemented and released (0.2.2). The client command is `nod`.
 
 ## Goal
 
@@ -377,7 +377,9 @@ root on a client can send it, and only about its own host.
   installer are never blocked, so in-flight requests finish and the upgrade
   path always works. The client maps 426 to exit 78.
 - **Notices.** The client prints a one-line note when the hub's
-  `latest_client` (validated as `X.Y.Z`) is newer. It never prints an install
+  `latest_client` (validated as `X.Y.Z`) is newer. `latest_client` is the
+  `VERSION` line of the client file the hub serves, not the hub's own version,
+  so a hub-only release does not nag. It never prints an install
   command: agents relay `nod`'s output, and the admin should not learn to paste
   root commands an agent handed them. The hub sends a Telegram list of outdated
   hosts once the set gains a host, but not until 24 h after the hub itself was

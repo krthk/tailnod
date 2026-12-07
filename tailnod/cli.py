@@ -168,14 +168,15 @@ def open_store(cfg: dict):
 
 
 def cmd_hosts(args) -> None:
-    from .hub import UNKNOWN_CLIENT, client_outdated
+    from .hub import UNKNOWN_CLIENT, client_outdated, served_client_version
 
     as_service_user(["hosts"])
     store = open_store(load_config())
+    latest = served_client_version(LIB_DIR / "client")
     for h in store.hosts():
         tags = ",".join(json.loads(h["tags"])) or h["owner"]
         version = h["client_version"] or UNKNOWN_CLIENT
-        if client_outdated(h["client_version"]):
+        if client_outdated(h["client_version"], latest):
             version += " (outdated)"
         seen = time.strftime("%Y-%m-%d %H:%M", time.localtime(h["client_seen_at"])) if h["client_seen_at"] else "-"
         print(f"{h['name']}\t{tags}\t{h['stable_id']}\tclient {version}\tseen {seen}\t"

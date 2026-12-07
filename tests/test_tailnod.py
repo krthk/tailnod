@@ -59,6 +59,11 @@ class FakeBot:
         self.next_id = 100
         self.lock = threading.Lock()
 
+    def set_commands(self, commands, chat_id):
+        if self.fail_send:
+            raise TelegramError("setMyCommands", None, "URLError(ConnectionResetError: reset)")
+        self.commands = (list(commands), chat_id)
+
     def send(self, chat_id, text, buttons=None, reply_to=None):
         if self.fail_send:
             raise TelegramError("sendMessage", 502, "Bad Gateway")
@@ -449,7 +454,7 @@ class HubTest(unittest.TestCase):
         token = self.enroll()
         self.assertIsNone(self.store.host("nodeA")["client_version"])
         status, body = self.versioned_call(token, "GET", "/v1/ping", version="0.2.1")
-        self.assertEqual((status, body["latest_client"], body["min_client"]), (200, tailnod.__version__, None))
+        self.assertEqual((status, body["latest_client"], body["min_client"]), (200, client.VERSION, None))
         row = self.store.host("nodeA")
         self.assertEqual((row["client_version"], row["client_seen_at"]), ("0.2.1", self.clock[0]))
         # a call without the header, or with junk, never overwrites it
@@ -473,7 +478,7 @@ class HubTest(unittest.TestCase):
     def test_create_reports_latest_client(self):
         token = self.enroll()
         status, body = self.versioned_call(token, "POST", "/v1/requests", self.new_request_body(), version="0.2.1")
-        self.assertEqual((status, body["latest_client"]), (201, tailnod.__version__))
+        self.assertEqual((status, body["latest_client"]), (201, client.VERSION))
 
     def test_min_client_version_floor(self):
         token = self.enroll()
@@ -518,7 +523,7 @@ class HubTest(unittest.TestCase):
     def test_client_notes_newer_version(self):
         token = self.enroll()
         said = []
-        with mock.patch.object(hubmod, "__version__", "9.9.9"):
+        with mock.patch.object(hubmod, "served_client_version", lambda d: "9.9.9"):
             self.assertEqual(self.run_client(token, ["true"], "a", said=said), 0)
         notes = [line for line in said if "is available" in line]
         self.assertEqual(len(notes), 1, said)
@@ -526,7 +531,7 @@ class HubTest(unittest.TestCase):
         self.assertNotIn("sudo", notes[0])
         said.clear()  # same version as the hub, or a hub that sends junk: no note
         for latest in (client.VERSION, "1.0.0\x1b[2J", "0.0.1"):
-            with mock.patch.object(hubmod, "__version__", latest):
+            with mock.patch.object(hubmod, "served_client_version", lambda d, v=latest: v):
                 self.run_client(token, ["true"], "a", said=said)
         self.assertFalse([line for line in said if "is available" in line], said)
 
@@ -535,13 +540,13 @@ class HubTest(unittest.TestCase):
         self.assertEqual(status, 200)
         import urllib.request
         script = urllib.request.urlopen(f"http://127.0.0.1:{self.port}/install.sh", timeout=5).read().decode()
-        self.assertIn(f"CLIENT_VERSION='{tailnod.__version__}'", script)
+        self.assertIn(f"CLIENT_VERSION='{client.VERSION}'", script)
         self.assertEqual(script.count('-H "X-Tailnod-Client: $CLIENT_VERSION"'), 2)
 
     def test_update_nudge(self):
         self.enroll(HOST_A)
         self.enroll(HOST_B)
-        self.store.record_client("nodeA", tailnod.__version__)
+        self.store.record_client("nodeA", client.VERSION)
         before = len(self.bot.sent)
         self.hub.nudge_outdated()  # bravo is outdated, but the hub was just upgraded: grace period
         self.assertEqual(len(self.bot.sent), before)
@@ -556,7 +561,7 @@ class HubTest(unittest.TestCase):
         self.store.record_client("nodeA", "0.0.1")  # alpha falls behind: a new entry, so one more
         self.hub.nudge_outdated()
         self.assertEqual(len(self.bot.sent), before + 2)
-        self.store.record_client("nodeA", tailnod.__version__)  # upgrading one host does not nag about the rest
+        self.store.record_client("nodeA", client.VERSION)  # upgrading one host does not nag about the rest
         self.hub.nudge_outdated()
         self.assertEqual(len(self.bot.sent), before + 2)
         self.clock[0] += hubmod.UPDATE_NUDGE_REPEAT  # weekly reminder while any remain
@@ -565,7 +570,7 @@ class HubTest(unittest.TestCase):
         self.store.record_client("nodeA", "0.0.1")  # caught up, then fell behind again: reported again
         self.hub.nudge_outdated()
         self.assertEqual(len(self.bot.sent), before + 4)
-        self.store.record_client("nodeA", tailnod.__version__)
+        self.store.record_client("nodeA", client.VERSION)
         self.store.record_client("nodeB", "9.0.0")  # newer than the hub is never outdated
         self.clock[0] += hubmod.UPDATE_NUDGE_REPEAT
         self.hub.nudge_outdated()
@@ -575,6 +580,42 @@ class HubTest(unittest.TestCase):
         with mock.patch.object(self.store, "kv_set") as kv_set:
             self.hub.nudge_outdated()
         kv_set.assert_not_called()
+
+    def test_bot_commands_registered_and_handled(self):
+        self.bot.fail_send = True
+        self.assertFalse(self.hub.register_commands())  # Telegram down: retried by the poller
+        self.bot.fail_send = False
+        self.assertTrue(self.hub.register_commands())
+        self.assertEqual(self.bot.commands, (hubmod.BOT_COMMANDS, APPROVER))  # the approver's chat only
+        for name, desc in hubmod.BOT_COMMANDS:  # Telegram's rules for the menu
+            self.assertRegex(name, r"^[a-z0-9_]{1,32}$")
+            self.assertTrue(3 <= len(desc) <= 256)
+        self.enroll(HOST_A)
+        for name, _ in [*hubmod.BOT_COMMANDS, ("start", "")]:  # every menu entry has a handler
+            before = len(self.bot.sent)
+            self.hub.handle_update({"update_id": 3, "message": {"text": f"/{name}", "from": {"id": APPROVER},
+                                                                "chat": {"id": APPROVER, "type": "private"}}})
+            self.assertEqual(len(self.bot.sent), before + 1, name)
+        self.assertIn("/pending, /hosts", self.bot.sent[-1]["text"])
+
+    def test_poller_registers_commands_once_reachable(self):
+        calls = []
+
+        def set_commands(commands, chat_id):
+            calls.append(chat_id)
+            if len(calls) == 1:
+                raise TelegramError("setMyCommands", None, "URLError(timeout)")
+
+        polls = []
+
+        def get_updates(offset):
+            polls.append(offset)
+            if len(polls) >= 4:  # a few more polls after success: no more setMyCommands
+                self.hub.stop.set()
+            return []
+        self.bot.set_commands, self.bot.get_updates = set_commands, get_updates
+        self.hub.poller()
+        self.assertEqual(calls, [APPROVER, APPROVER])  # failed once, then set once and not again
 
     def test_hosts_command_shows_versions(self):
         self.enroll(HOST_A)
@@ -1012,11 +1053,14 @@ class ClientTest(unittest.TestCase):
 
     def test_version(self):
         import tailnod
-        self.assertEqual(client.VERSION, tailnod.__version__)
+        from tailnod.hub import parse_version, served_client_version
+        # The client's version moves only when the client changes; it never runs ahead of the hub.
+        self.assertLessEqual(parse_version(client.VERSION), parse_version(tailnod.__version__))
+        self.assertEqual(served_client_version(ROOT / "client"), client.VERSION)
         for flag in ("--version", "-V"):
             with self.assertRaises(client.Abort) as cm:
                 client.main([flag])  # works unprivileged
-            self.assertEqual((cm.exception.code, str(cm.exception)), (0, f"nod {tailnod.__version__}"))
+            self.assertEqual((cm.exception.code, str(cm.exception)), (0, f"nod {client.VERSION}"))
         # after the command name, --version belongs to the command
         self.assertEqual(client.parse_args(["ls", "--version"])[3], ["ls", "--version"])
 
@@ -1163,13 +1207,20 @@ class VersionTest(unittest.TestCase):
         floor = hubmod.MIN_CLIENT_VERSION
         if floor is not None:
             self.assertIsNotNone(hubmod.parse_version(floor))
-            self.assertLessEqual(hubmod.parse_version(floor), hubmod.parse_version(tailnod.__version__))
+            served = hubmod.served_client_version(ROOT / "client")
+            self.assertLessEqual(hubmod.parse_version(floor), hubmod.parse_version(served))
 
     def test_parse_and_compare(self):
         self.assertEqual(hubmod.parse_version("0.2.10"), (0, 2, 10))
         for bad in ("0.2", "0.2.1.4", "v0.2.1", "٠.2.1", " 0.2.1", "0.2.1\n", None, 21):
             self.assertIsNone(hubmod.parse_version(bad), bad)
         self.assertTrue(hubmod.client_outdated(None, "0.2.1"))
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "run").write_text('x = 1\nVERSION = "1.2.3"\n')
+            self.assertEqual(hubmod.served_client_version(Path(d)), "1.2.3")
+            (Path(d) / "run").write_text('VERSION = "1.2"\n')
+            with self.assertRaises(ValueError):
+                hubmod.served_client_version(Path(d))
         self.assertTrue(hubmod.client_outdated("0.2.0", "0.2.1"))
         self.assertTrue(hubmod.client_outdated("0.2.9", "0.2.10"))  # numeric, not string, order
         self.assertFalse(hubmod.client_outdated("0.2.1", "0.2.1"))
@@ -1209,6 +1260,16 @@ class TelegramTest(unittest.TestCase):
             with self.assertRaises(TelegramError):
                 bot.call("getUpdates")
         self.assertEqual(op.call_count, 1)
+
+    def test_set_commands_payload(self):
+        bot = Bot("123456:SECRETSECRET")
+        with mock.patch.object(bot, "call") as call:
+            bot.set_commands([("hosts", "Enrolled hosts")], 111)
+        method, params = call.call_args.args
+        self.assertEqual(method, "setMyCommands")
+        self.assertEqual(params, {"commands": [{"command": "hosts", "description": "Enrolled hosts"}],
+                                  "scope": {"type": "chat", "chat_id": 111}})
+        self.assertEqual(json.loads(tailnod_telegram._encode(params["scope"])), {"type": "chat", "chat_id": 111})
 
     def test_errors_hide_token(self):
         bot = Bot("123456:SECRETSECRET", api_base="http://127.0.0.1:1")

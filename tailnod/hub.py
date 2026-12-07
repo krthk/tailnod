@@ -42,12 +42,17 @@ MAX_HANDLERS_PER_PEER = 8
 # Raise only in a release that fixes a client-side security problem: from then on,
 # older clients cannot create requests until the installer is rerun on them
 # (in-flight requests, upgrades and enrollment keep working). A test keeps it
-# at or below __version__.
+# at or below the served client's version.
 MIN_CLIENT_VERSION: str | None = None
 VERSION_RE = re.compile(r"[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}")  # ASCII digits only
 UPDATE_NUDGE_GRACE = 24 * 3600  # after the hub is upgraded, time to upgrade clients before a reminder
 UPDATE_NUDGE_REPEAT = 7 * 24 * 3600
 UNKNOWN_CLIENT = "0.2.0 or older"  # clients before 0.2.1 do not report a version
+# The bot's chat commands: handled in handle_message, shown in the approver's menu.
+BOT_COMMANDS = [
+    ("pending", "Open requests waiting for a decision"),
+    ("hosts", "Enrolled hosts and their client versions"),
+]
 TTY_WARNING = ("a terminal is attached (--tty): whoever controls it can type input you cannot see; "
                "approve only if you are at that terminal")
 DEVICE_WATCH_INTERVAL = 10.0  # seconds between checks that the bound interface is still the same
@@ -63,7 +68,19 @@ def parse_version(value: Any) -> tuple[int, int, int] | None:
     return None
 
 
-def client_outdated(reported: str | None, latest: str = __version__) -> bool:
+CLIENT_VERSION_LINE = re.compile(rb'^VERSION = "([0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4})"$', re.M)
+
+
+def served_client_version(client_dir: Path) -> str:
+    """The version of the client file this hub serves. It moves only when the client
+    (client/run or the installer) changes, so a hub-only release nags nobody."""
+    m = CLIENT_VERSION_LINE.search((client_dir / "run").read_bytes())
+    if not m:
+        raise ValueError("client/run has no VERSION line")
+    return m.group(1).decode()
+
+
+def client_outdated(reported: str | None, latest: str) -> bool:
     """Older than latest; an unknown version counts as old, a newer one never does."""
     have = parse_version(reported)
     return have is None or have < (parse_version(latest) or (0, 0, 0))
@@ -234,7 +251,7 @@ class Hub:
         if floor and (have is None or have < floor):
             raise HTTPError(426, f"this tailnod client ({client_version if have else UNKNOWN_CLIENT}) is older than "
                             f"the minimum {MIN_CLIENT_VERSION}; rerun the tailnod installer on this host",
-                            min_client=MIN_CLIENT_VERSION, latest_client=__version__)
+                            min_client=MIN_CLIENT_VERSION, latest_client=self.latest_client)
         r = validate_request(body)
         now = self.store.now()
         r.update(stable_id=peer.stable_id, host=peer.short_name, created_at=now, expires_at=now + r.pop("ttl"))
@@ -259,7 +276,7 @@ class Hub:
             self.notify("req", r["id"])
         log("request_created", id=r["id"], host=peer.name, user=r["user"], argv=r["argv"], cwd=r["cwd"],
             reason=r["reason"], warnings=r["warnings"])
-        return 201, {"status": "pending", "expires_at": r["expires_at"], "latest_client": __version__}
+        return 201, {"status": "pending", "expires_at": r["expires_at"], "latest_client": self.latest_client}
 
     def own_request(self, peer: Peer, request_id: str):
         row = self.store.request(request_id) if HEX32.match(request_id) else None
@@ -317,6 +334,10 @@ class Hub:
 
     # ---- installer --------------------------------------------------------------
 
+    @property
+    def latest_client(self) -> str:
+        return served_client_version(self.cfg.client_dir)
+
     def client_bytes(self) -> bytes:
         return (self.cfg.client_dir / "run").read_bytes()
 
@@ -327,7 +348,7 @@ class Hub:
             "@HUB_PORT@": str(self.cfg.port),
             "@HUB_STABLE_ID@": self.cfg.hub_stable_id,
             "@RUN_SHA256@": hashlib.sha256(self.client_bytes()).hexdigest(),
-            "@CLIENT_VERSION@": __version__,
+            "@CLIENT_VERSION@": self.latest_client,
         }
         for k, v in values.items():
             if not re.fullmatch(r"[A-Za-z0-9.:_-]+", v):
@@ -357,13 +378,14 @@ class Hub:
             self.bot.send(self.cfg.chat_id, clip_lines(lines) or "Nothing pending.")
         elif text == "/hosts":
             lines = [f"{render.esc(h['name'])} · client {render.esc(h['client_version'] or UNKNOWN_CLIENT)}"
-                     f"{' (outdated)' if client_outdated(h['client_version']) else ''}"
+                     f"{' (outdated)' if client_outdated(h['client_version'], self.latest_client) else ''}"
                      f"{' · seen ' + ago(self.store.now() - h['client_seen_at']) if h['client_seen_at'] else ''}"
                      f" · enrolled {time.strftime('%Y-%m-%d', time.localtime(h['enrolled_at']))}"
                      for h in self.store.hosts()]
             self.bot.send(self.cfg.chat_id, clip_lines(lines) or "No hosts enrolled.")
         elif text == "/start":
-            self.bot.send(self.cfg.chat_id, "tailnod hub is running. Commands: /pending, /hosts")
+            self.bot.send(self.cfg.chat_id, "tailnod hub is running. Commands: "
+                          + ", ".join(f"/{name}" for name, _ in BOT_COMMANDS))
 
     def handle_callback(self, cq: dict) -> None:
         cb_id = cq.get("id", "")
@@ -410,11 +432,24 @@ class Hub:
             self.bot.answer_callback(cb_id, answer)
             self.notify("enr", ident)
 
+    def register_commands(self) -> bool:
+        """Put BOT_COMMANDS in the approver's private-chat menu. True once Telegram accepted it."""
+        try:
+            self.bot.set_commands(BOT_COMMANDS, self.cfg.chat_id)
+        except TelegramError as e:
+            log("telegram_commands_failed", status=e.status, error=e.description)
+            return False
+        log("telegram_commands_set", commands=[name for name, _ in BOT_COMMANDS])
+        return True
+
     def poller(self) -> None:
         offset_s = self.store.kv_get("tg_offset")
         offset = int(offset_s) if offset_s else None
         backoff = 1.0
+        commands_set = False
         while not self.stop.is_set():
+            if not commands_set:  # retried each poll until Telegram is reachable
+                commands_set = self.register_commands()
             try:
                 updates = self.bot.get_updates(offset)
                 backoff = 1.0
@@ -463,10 +498,11 @@ class Hub:
             state = json.loads(raw or "{}")
         except ValueError:
             state = {}
-        if not isinstance(state, dict) or state.get("latest") != __version__:
-            state = {"latest": __version__, "since": now, "notified": [], "sent_at": 0}
+        latest = self.latest_client
+        if not isinstance(state, dict) or state.get("latest") != latest:
+            state = {"latest": latest, "since": now, "notified": [], "sent_at": 0}
         outdated = sorted(f"{h['name']} {h['client_version'] or UNKNOWN_CLIENT}"
-                          for h in self.store.hosts() if client_outdated(h["client_version"]))
+                          for h in self.store.hosts() if client_outdated(h["client_version"], latest))
         # Forget hosts that caught up, so one that falls behind again is reported again.
         state["notified"] = [x for x in state["notified"] if x in outdated]
         if not outdated:
@@ -475,9 +511,9 @@ class Hub:
             new = set(outdated) - set(state["notified"])
             if new or now - state["sent_at"] >= UPDATE_NUDGE_REPEAT:
                 lines = clip_lines([f"• {render.esc(x)}" for x in outdated], render.MAX_RENDERED - 200)
-                self.bot.send(self.cfg.chat_id, f"⬆️ tailnod {render.esc(__version__)} is on the hub. These hosts run an "
+                self.bot.send(self.cfg.chat_id, f"⬆️ tailnod client {render.esc(latest)} is on the hub. These hosts run an "
                               f"older client:\n{lines}\nRerun the installer on each (it needs real sudo).")
-                log("update_nudge", latest=__version__, outdated=outdated)
+                log("update_nudge", latest=latest, outdated=outdated)
                 state.update(notified=outdated, sent_at=now)
         encoded = json.dumps(state)
         if encoded != raw:  # the sweeper calls this every 30 s: write only on change
@@ -772,7 +808,7 @@ class Handler(BaseHTTPRequestHandler):
                 hub.store.record_client(host["stable_id"], client_version)
             body = self._body() if method == "POST" else {}
             if method == "GET" and rest == ["ping"]:
-                return self._send(200, {"ok": True, "host": host["name"], "latest_client": __version__,
+                return self._send(200, {"ok": True, "host": host["name"], "latest_client": hub.latest_client,
                                         "min_client": MIN_CLIENT_VERSION})
             if method == "POST" and rest == ["requests"]:
                 return self._send(*hub.api_create(peer, host, body, client_version))
