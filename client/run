@@ -236,8 +236,10 @@ def path_args(argv: list[str], cwd: str):
         if not candidate or candidate.startswith("-"):
             continue
         p = candidate if candidate.startswith("/") else os.path.join(cwd, candidate)
-        # Existing paths, plus anything path-like that could be created after approval.
-        if os.path.lexists(p) or "/" in candidate:
+        # Existing paths, plus not-yet-existing ones that clearly are paths: absolute,
+        # ./ or ../, or under an existing directory here. Not dataset names, CIDRs, URLs.
+        if (os.path.lexists(p) or candidate.startswith(("/", "./", "../"))
+                or ("/" in candidate and os.path.isdir(os.path.join(cwd, candidate.split("/", 1)[0])))):
             yield candidate, os.path.normpath(p)
 
 

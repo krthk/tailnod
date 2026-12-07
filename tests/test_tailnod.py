@@ -435,6 +435,15 @@ class HubTest(unittest.TestCase):
         resp = self.raw(b"POST /v1/enroll HTTP/1.1\r\nHost: x\r\nContent-Length: 2000\r\n\r\n" + big)
         self.assertIn(b" 413 ", resp.split(b"\r\n", 1)[0])
 
+    def test_empty_body_post_and_head(self):
+        token = self.enroll()
+        rid, _, _ = self.request(token)
+        req = (f"POST /v1/requests/{rid}/cancel HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {token}\r\n"
+               "Content-Length: 0\r\n\r\n").encode()
+        self.assertIn(b" 200 ", self.raw(req).split(b"\r\n", 1)[0])
+        resp = self.raw(b"HEAD /install.sh HTTP/1.1\r\nHost: x\r\n\r\n")
+        self.assertTrue(resp.endswith(b"\r\n\r\n"), resp)  # headers only
+
     def test_read_deadline_and_per_peer_cap(self):
         import socket
         with mock.patch("tailnod.hub.READ_DEADLINE", 0.5), mock.patch("tailnod.hub.MAX_HANDLERS_PER_PEER", 2):
@@ -630,6 +639,13 @@ class ClientTest(unittest.TestCase):
             w = client.compute_warnings(["/usr/bin/dpkg", "-i", f"{d}/later.deb"], "/usr/bin/dpkg", "/", "none")
             self.assertTrue(any("later.deb" in x for x in w), w)
         self.assertFalse(client.user_writable("/etc/tailnod-test-does-not-exist/x.conf"))
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "sub").mkdir()
+            not_paths = ["bigpool/appdata/foo", "100.64.0.0/10", "https://example.com/x", "ghcr.io/org/img"]
+            w = client.compute_warnings(["/usr/sbin/zfs", "list", *not_paths], "/usr/sbin/zfs", d, "none")
+            self.assertEqual(w, [])
+            w = client.compute_warnings(["/usr/bin/cp", "/etc/hostname", "sub/new.conf", "./x"], "/usr/bin/cp", d, "none")
+            self.assertTrue(any("sub/new.conf" in x and "./x" in x for x in w), w)
         for name in ("sed", "script", "tmux", "screen"):
             self.assertTrue(client.SHELLISH.match(name), name)
 

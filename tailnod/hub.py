@@ -526,6 +526,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def setup(self) -> None:
         super().setup()
+        self.close_connection = True  # one request per connection, whatever the method
         # `timeout` bounds each read; this bounds the whole request, so a client that
         # trickles bytes cannot hold a slot. Cancelled once the request is read.
         self._read_timer = threading.Timer(READ_DEADLINE, self._read_expired)
@@ -554,7 +555,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Connection", "close")
         self.end_headers()
         self.close_connection = True
-        self.wfile.write(body)
+        if self.command != "HEAD":
+            self.wfile.write(body)
 
     def _body(self, limit: int = MAX_BODY) -> dict:
         try:
@@ -563,7 +565,10 @@ class Handler(BaseHTTPRequestHandler):
             raise HTTPError(400, "bad Content-Length")
         if length < 0 or length > limit:
             raise HTTPError(413, "bad request body length")
-        raw = self.rfile.read(length) if length else b"{}"
+        if not length:
+            self._request_read()
+            return {}
+        raw = self.rfile.read(length)
         self._request_read()
         if len(raw) != length:
             raise HTTPError(400, "incomplete request body")
@@ -623,7 +628,10 @@ class Handler(BaseHTTPRequestHandler):
         except HTTPError as e:
             if e.status >= 401:
                 log("http_refused", status=e.status, error=e.message, peer=self.client_address[0], path=self.path[:100])
-            self._send(e.status, {"error": e.message})
+            try:
+                self._send(e.status, {"error": e.message})
+            except OSError:  # e.g. the read deadline already closed the connection
+                pass
         except (BrokenPipeError, ConnectionResetError):
             pass
         except Exception as e:

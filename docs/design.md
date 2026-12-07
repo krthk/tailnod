@@ -303,7 +303,7 @@ effect.
 
 **Client (each machine).**
 ```
-sudo sh -c 'curl -q --noproxy "*" -fsSL "http://$(tailscale ip -4 <hub-name>):743/install.sh" | bash'
+sudo bash -c 'set -o pipefail; ip=$(tailscale ip -4 <hub-name>) && curl -q --noproxy "*" -fsSL "http://$ip:743/install.sh" | bash'
 ```
 The hub is resolved through tailscaled, never through LAN DNS. The command fails
 closed if Tailscale is down or the hub isn't in the tailnet.

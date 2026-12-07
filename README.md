@@ -57,13 +57,14 @@ or the equivalent grant.
 
 If the hub's state lives on a filesystem that is mounted late (a ZFS dataset,
 say), add a drop-in so the unit also requires that mount:
-`AssertPathIsMountPoint=/path/to/state` under `[Service]`. The unit already
+`AssertPathIsMountPoint=/path/to/state` under `[Unit]`, plus `Requires=` and
+`After=` on the unit that mounts it. The unit already
 refuses to start unless the state directory exists and belongs to `tailnod`.
 
 ## Add a machine
 
 ```bash
-sudo sh -c 'curl -q --noproxy "*" -fsSL "http://$(tailscale ip -4 <hub-name>):743/install.sh" | bash'
+sudo bash -c 'set -o pipefail; ip=$(tailscale ip -4 <hub-name>) && curl -q --noproxy "*" -fsSL "http://$ip:743/install.sh" | bash'
 ```
 
 Then tap **Enroll** in Telegram. The hub address is resolved through
@@ -99,7 +100,8 @@ nod [--reason TEXT] [--ttl 10m] [--stdin] [--] COMMAND [ARGS...]
 - Once nod prints `nod: approved; running`, its exit status is the command's
   own. Before that, nod uses its own codes so scripts and agents can tell what
   happened: `64` bad usage, `69` hub unavailable, `75` no decision in time or
-  too many open requests, `77` rejected (don't retry), `78` host not enrolled,
+  too many open requests, `77` rejected (don't retry), `78` host not enrolled
+  or revoked, or bad local config, `127` command not found (nothing was sent),
   `130` cancelled.
 
 `nod --help` (works without sudo) has the full reference, including guidance
