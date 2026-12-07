@@ -1,0 +1,585 @@
+"""End-to-end-ish tests: real HTTP server and client module, fake Telegram and whois."""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent.parent
+import sys  # noqa: E402
+
+sys.path.insert(0, str(ROOT))
+
+from tailnod import render  # noqa: E402
+from tailnod.hub import BoundedServer, Handler, Hub, HubConfig  # noqa: E402
+from tailnod.store import Store  # noqa: E402
+from tailnod.tailscale import Peer, TailscaleError, parse_whois  # noqa: E402
+from tailnod.telegram import Bot, TelegramError, _encode  # noqa: E402
+
+APPROVER = 111
+SUFFIX = "example-tn.ts.net"
+HOST_A = Peer("nodeA", f"alpha.{SUFFIX}", "me@example.com", (), "linux")
+HOST_B = Peer("nodeB", f"bravo.{SUFFIX}", "tagged-devices", ("tag:server",), "linux")
+FOREIGN = Peer("nodeF", "eve.other-tn.ts.net", "eve@example.com", (), "linux")
+
+
+def load_client():
+    loader = importlib.machinery.SourceFileLoader("tailnod_client", str(ROOT / "client" / "run"))
+    spec = importlib.util.spec_from_loader("tailnod_client", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+client = load_client()
+
+
+class FakeBot:
+    def __init__(self):
+        self.sent: list[dict] = []
+        self.edits: list[dict] = []
+        self.answers: list[tuple[str, str]] = []
+        self.fail_send = False
+        self.next_id = 100
+        self.lock = threading.Lock()
+
+    def send(self, chat_id, text, buttons=None, reply_to=None):
+        if self.fail_send:
+            raise TelegramError("sendMessage", 502, "Bad Gateway")
+        with self.lock:
+            self.next_id += 1
+            self.sent.append({"chat": chat_id, "text": text, "buttons": buttons, "id": self.next_id})
+            return {"message_id": self.next_id}
+
+    def edit(self, chat_id, message_id, text, buttons=None):
+        with self.lock:
+            self.edits.append({"id": message_id, "text": text, "buttons": buttons})
+
+    def answer_callback(self, cb_id, text="", alert=False):
+        self.answers.append((cb_id, text))
+
+    def last_edit(self, message_id):
+        with self.lock:
+            for e in reversed(self.edits):
+                if e["id"] == message_id:
+                    return e
+        return None
+
+
+class HubTest(unittest.TestCase):
+    def setUp(self):
+        quiet = mock.patch("tailnod.hub.log", lambda *a, **k: None)
+        quiet.start()
+        self.addCleanup(quiet.stop)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.clock = [1_000_000.0]
+        self.store = Store(Path(self.tmp.name) / "hub.db", now=lambda: self.clock[0])
+        self.bot = FakeBot()
+        self.peer = HOST_A
+        client_dir = Path(self.tmp.name) / "client"
+        client_dir.mkdir()
+        (client_dir / "run").write_bytes((ROOT / "client" / "run").read_bytes())
+        (client_dir / "install.sh.in").write_text((ROOT / "client" / "install.sh.in").read_text())
+        self.hub = Hub(
+            cfg=HubConfig(APPROVER, APPROVER, "127.0.0.1", 0, SUFFIX, "nodeHUB", client_dir),
+            store=self.store,
+            bot=self.bot,
+            whois=self._whois,
+        )
+        self.server = BoundedServer(("127.0.0.1", 0), Handler, self.hub)
+        self.port = self.server.server_address[1]
+        self.threads = [
+            threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True),
+            threading.Thread(target=self.hub.edit_worker, daemon=True),
+        ]
+        for t in self.threads:
+            t.start()
+
+    def tearDown(self):
+        self.hub.stop.set()
+        self.hub.notify()
+        self.server.shutdown()
+        self.server.server_close()
+        self.store.close()
+        self.tmp.cleanup()
+
+    def _whois(self, ip):
+        if self.peer is None:
+            raise TailscaleError("unknown peer")
+        return self.peer
+
+    def api(self, token="") -> client.Hub:
+        return client.Hub("127.0.0.1", self.port, token)
+
+    def tap(self, data, sender=APPROVER, chat=APPROVER, username="admin", chat_type="private"):
+        self.hub.handle_update({"update_id": 1, "callback_query": {
+            "id": "cb", "data": data, "from": {"id": sender, "username": username},
+            "message": {"message_id": 1, "chat": {"id": chat, "type": chat_type}}}})
+        return self.bot.answers[-1][1]
+
+    def wait_edit(self, msg_id, contains, timeout=3.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            e = self.bot.last_edit(msg_id)
+            if e and contains in e["text"]:
+                return e
+            time.sleep(0.02)
+        self.fail(f"no edit of {msg_id} containing {contains!r}; last={self.bot.last_edit(msg_id)}")
+
+    def enroll(self, peer=HOST_A) -> str:
+        self.peer = peer
+        eid = os.urandom(16).hex()
+        status, body = self.api().call("POST", "/v1/enroll", {"enroll_id": eid})
+        self.assertEqual(status, 202, body)
+        self.assertEqual(self.tap(f"e:{eid}"), "Enrolled")
+        status, body = self.api().call("GET", f"/v1/enroll/{eid}")
+        self.assertEqual(body["status"], "approved")
+        return body["token"]
+
+    def request(self, token, argv=None, ttl=600, **extra):
+        rid = os.urandom(16).hex()
+        body = {"id": rid, "user": "alice", "cwd": "/home/alice", "argv": argv or ["/usr/bin/id"],
+                "real_path": (argv or ["/usr/bin/id"])[0], "reason": "test", "ttl": ttl, "warnings": [],
+                "stdin": "tty"}
+        body.update(extra)
+        status, resp = self.api(token).call("POST", "/v1/requests", body)
+        return rid, status, resp
+
+    # ---- enrollment ----------------------------------------------------------------------
+
+    def test_enrollment_flow_and_token_once(self):
+        eid = os.urandom(16).hex()
+        status, _ = self.api().call("POST", "/v1/enroll", {"enroll_id": eid})
+        self.assertEqual(status, 202)
+        self.assertIn("alpha", self.bot.sent[-1]["text"])
+        self.assertEqual(self.bot.sent[-1]["buttons"][0][0]["callback_data"], f"e:{eid}")
+        # second pending enrollment for the same node is refused
+        status, _ = self.api().call("POST", "/v1/enroll", {"enroll_id": os.urandom(16).hex()})
+        self.assertEqual(status, 409)
+        # another node cannot read this enrollment
+        self.peer = HOST_B
+        status, _ = self.api().call("GET", f"/v1/enroll/{eid}")
+        self.assertEqual(status, 404)
+        self.peer = HOST_A
+        self.assertEqual(self.tap(f"e:{eid}"), "Enrolled")
+        status, body = self.api().call("GET", f"/v1/enroll/{eid}?wait=1")
+        self.assertEqual(body["status"], "approved")
+        self.assertRegex(body["token"], r"^[0-9a-f]{64}$")
+        status, body = self.api().call("GET", f"/v1/enroll/{eid}")
+        self.assertEqual(body, {"status": "collected"})
+        self.assertIsNone(self.store.enrollment(eid)["token_once"])
+        # enrolled hosts cannot ask again (token takeover)
+        status, _ = self.api().call("POST", "/v1/enroll", {"enroll_id": os.urandom(16).hex()})
+        self.assertEqual(status, 409)
+        # double tap is harmless
+        self.assertTrue(self.tap(f"e:{eid}").startswith("Already"))
+
+    def test_enrollment_reject_cooldown_and_expiry(self):
+        eid = os.urandom(16).hex()
+        self.api().call("POST", "/v1/enroll", {"enroll_id": eid})
+        self.assertEqual(self.tap(f"x:{eid}"), "Rejected")
+        status, _ = self.api().call("POST", "/v1/enroll", {"enroll_id": os.urandom(16).hex()})
+        self.assertEqual(status, 429)
+        self.clock[0] += 61
+        eid2 = os.urandom(16).hex()
+        status, _ = self.api().call("POST", "/v1/enroll", {"enroll_id": eid2})
+        self.assertEqual(status, 202)
+        self.clock[0] += 601
+        self.store.sweep()
+        self.assertEqual(self.store.enrollment(eid2)["status"], "expired")
+        self.assertEqual(self.tap(f"e:{eid2}"), "Expired")
+
+    def test_uncollected_enrollment_is_undone(self):
+        eid = os.urandom(16).hex()
+        self.api().call("POST", "/v1/enroll", {"enroll_id": eid})
+        self.tap(f"e:{eid}")
+        self.assertIsNotNone(self.store.host("nodeA"))
+        self.clock[0] += 601
+        self.store.sweep()
+        self.assertIsNone(self.store.host("nodeA"))
+        self.assertIsNone(self.store.enrollment(eid)["token_once"])
+
+    def test_foreign_and_unknown_peers_refused(self):
+        self.peer = FOREIGN
+        self.assertEqual(self.api().call("POST", "/v1/enroll", {"enroll_id": os.urandom(16).hex()})[0], 403)
+        self.assertEqual(self.api().call("GET", "/install.sh")[0], 403)
+        self.peer = None
+        self.assertEqual(self.api().call("GET", "/run")[0], 403)
+
+    def test_unauthorized_callbacks(self):
+        token = self.enroll()
+        rid, status, _ = self.request(token)
+        self.assertEqual(self.tap(f"a:{rid}", sender=999), "Not authorized")
+        self.assertEqual(self.tap(f"a:{rid}", chat=-5), "Not authorized")
+        self.assertEqual(self.tap(f"a:{rid}", chat_type="group"), "Not authorized")
+        self.assertEqual(self.tap("a:not-hex"), "Unknown action")
+        self.assertEqual(self.store.request(rid)["status"], "pending")
+
+    # ---- requests -------------------------------------------------------------------------
+
+    def test_auth_required(self):
+        token = self.enroll()
+        _, status, _ = self.request("0" * 64)
+        self.assertEqual(status, 401)
+        self.peer = HOST_B  # right token, wrong node
+        _, status, _ = self.request(token)
+        self.assertEqual(status, 401)
+
+    def test_approve_run_result(self):
+        token = self.enroll()
+        rid, status, resp = self.request(token, argv=["/usr/bin/systemctl", "restart", "x.service"])
+        self.assertEqual(status, 201, resp)
+        msg = self.bot.sent[-1]
+        self.assertIn("/usr/bin/systemctl restart x.service", msg["text"])
+        self.assertEqual(msg["buttons"][0][0]["callback_data"], f"a:{rid}")
+        api = self.api(token)
+        result = {}
+        t = threading.Thread(target=lambda: result.update(s=api.call("GET", f"/v1/requests/{rid}?wait=5", timeout=10)))
+        t.start()
+        time.sleep(0.2)
+        self.assertEqual(self.tap(f"a:{rid}"), "Approved")
+        t.join(5)
+        self.assertEqual(result["s"][1]["status"], "approved")
+        self.assertEqual(self.tap(f"r:{rid}"), "Already approved")
+        self.assertEqual(api.call("POST", f"/v1/requests/{rid}/started", {})[0], 200)
+        self.assertEqual(api.call("POST", f"/v1/requests/{rid}/started", {})[0], 200)  # idempotent
+        self.assertEqual(api.call("POST", f"/v1/requests/{rid}/cancel", {})[1]["status"], "running")
+        self.assertEqual(api.call("POST", f"/v1/requests/{rid}/result", {"exit_code": 3})[0], 200)
+        self.assertEqual(api.call("POST", f"/v1/requests/{rid}/started", {})[0], 409)  # no revival
+        edit = self.wait_edit(msg["id"], "exit 3")
+        self.assertIsNone(edit["buttons"] or None)
+        # other hosts cannot see it
+        self.peer = HOST_B
+        self.assertEqual(self.api(token).call("GET", f"/v1/requests/{rid}")[0], 401)
+
+    def test_reject_and_cancel(self):
+        token = self.enroll()
+        api = self.api(token)
+        rid, _, _ = self.request(token)
+        self.assertEqual(self.tap(f"r:{rid}"), "Rejected")
+        self.assertEqual(api.call("GET", f"/v1/requests/{rid}")[1]["status"], "rejected")
+        self.assertEqual(api.call("POST", f"/v1/requests/{rid}/started", {})[0], 409)
+        rid2, _, _ = self.request(token)
+        self.tap(f"a:{rid2}")
+        self.assertEqual(api.call("POST", f"/v1/requests/{rid2}/cancel", {})[1]["status"], "cancelled")
+        self.assertEqual(api.call("POST", f"/v1/requests/{rid2}/started", {})[0], 409)
+
+    def test_expiry_and_start_grace(self):
+        token = self.enroll()
+        api = self.api(token)
+        rid, _, _ = self.request(token, ttl=60)
+        self.clock[0] += 61
+        self.assertEqual(self.tap(f"a:{rid}"), "Expired")
+        self.assertEqual(api.call("GET", f"/v1/requests/{rid}")[1]["status"], "expired")
+        rid2, _, _ = self.request(token, ttl=60)
+        self.clock[0] += 59
+        self.assertEqual(self.tap(f"a:{rid2}"), "Approved")
+        self.clock[0] += 30  # past expires_at but inside the start grace
+        self.assertEqual(api.call("POST", f"/v1/requests/{rid2}/started", {})[0], 200)
+        rid3, _, _ = self.request(token, ttl=60)
+        self.tap(f"a:{rid3}")
+        self.clock[0] += 200
+        self.assertEqual(api.call("POST", f"/v1/requests/{rid3}/started", {})[0], 409)
+
+    def test_limits_and_validation(self):
+        token = self.enroll()
+        for _ in range(3):
+            self.assertEqual(self.request(token)[1], 201)
+        self.assertEqual(self.request(token)[1], 429)
+        for row in self.store.pending_requests():
+            self.store.transition(row["id"], ("pending",), "rejected")
+        self.assertEqual(self.request(token, argv=["/bin/echo", "x" * 3600])[1], 400)
+        self.assertEqual(self.request(token, argv=["relative"])[1], 400)
+        self.assertEqual(self.request(token, ttl=99999)[1], 400)
+        rid, status, _ = self.request(token)
+        self.assertEqual(status, 201)
+        body = {"id": rid, "user": "k", "cwd": "/", "argv": ["/usr/bin/id"], "real_path": "/usr/bin/id",
+                "reason": "", "ttl": 60, "warnings": [], "stdin": "tty"}
+        self.assertEqual(self.api(token).call("POST", "/v1/requests", body)[0], 409)  # duplicate id
+
+    def test_telegram_failure_fails_request(self):
+        token = self.enroll()
+        self.bot.fail_send = True
+        rid, status, _ = self.request(token)
+        self.assertEqual(status, 502)
+        self.assertEqual(self.store.request(rid)["status"], "failed")
+
+    def test_installer_render(self):
+        status, _ = self.api().call("GET", "/install.sh")
+        self.assertEqual(status, 200)
+        script = self.hub.install_script().decode()
+        self.assertNotIn("@HUB_", script)
+        self.assertIn("HUB_STABLE_ID='nodeHUB'", script)
+        sha = hashlib.sha256((ROOT / "client" / "run").read_bytes()).hexdigest()
+        self.assertIn(f"RUN_SHA256='{sha}'", script)
+
+    def run_client(self, token, args, decide):
+        """Run client.main() against this hub, tapping `decide` once the request appears."""
+        cfg_dir = Path(self.tmp.name) / "etc"
+        cfg_dir.mkdir(exist_ok=True)
+        (cfg_dir / "client.json").write_text(json.dumps({"hub_ip": "127.0.0.1", "hub_port": self.port, "hub_stable_id": "nodeHUB"}))
+        (cfg_dir / "token").write_text(token + "\n")
+
+        def approver():
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                rows = self.store.pending_requests()
+                if rows:
+                    self.tap(f"{decide}:{rows[0]['id']}")
+                    return
+                time.sleep(0.05)
+
+        t = threading.Thread(target=approver)
+        t.start()
+        with mock.patch.multiple(client, CONFIG_PATH=str(cfg_dir / "client.json"), TOKEN_PATH=str(cfg_dir / "token"),
+                                 verify_hub=lambda cfg: None, say=lambda m: None), \
+             mock.patch.object(client.os, "geteuid", lambda: 0), \
+             mock.patch.dict(os.environ, {"SUDO_USER": "alice"}):
+            try:
+                code = client.main(args)
+            except client.Abort as e:
+                code = ("abort", e.code, str(e))
+        t.join()
+        return code
+
+    def test_client_end_to_end(self):
+        token = self.enroll()
+        self.assertEqual(self.run_client(token, ["--reason", "e2e", "sh", "-c", "exit 7"], "a"), 7)
+        rows = self.store._all("SELECT * FROM requests")
+        self.assertEqual(rows[0]["status"], "done")
+        self.assertEqual(rows[0]["exit_code"], 7)
+        self.assertIn("shell", rows[0]["warnings"])
+        rejected = self.run_client(token, ["true"], "r")
+        self.assertEqual(rejected[:2], ("abort", client.EX_NOPERM))
+        self.assertIn("rejected", rejected[2])
+        # without --stdin a non-terminal stdin is not passed to the command
+        self.assertEqual(self.run_client(token, ["sh", "-c", "test \"$(readlink /proc/self/fd/0)\" = /dev/null"], "a"), 0)
+        self.assertEqual(self.run_client(token, ["no-such-cmd-xyz"], "a")[:2], ("abort", 127))
+
+    def raw(self, request: bytes) -> bytes:
+        import socket
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as sock:
+            sock.sendall(request)
+            chunks = []
+            while True:
+                data = sock.recv(65536)
+                if not data:
+                    break
+                chunks.append(data)
+        return b"".join(chunks)
+
+    def test_negative_length_and_connection_close(self):
+        resp = self.raw(b"POST /v1/enroll HTTP/1.1\r\nHost: x\r\nContent-Length: -1\r\n\r\n")
+        self.assertIn(b" 413 ", resp.split(b"\r\n", 1)[0])
+        resp = self.raw(b"GET /install.sh HTTP/1.1\r\nHost: x\r\n\r\n")  # server must close: recv returns
+        self.assertIn(b"Connection: close", resp)
+
+    def test_concurrent_requests_respect_limit(self):
+        token = self.enroll()
+        results = []
+        threads = [threading.Thread(target=lambda: results.append(self.request(token)[1])) for _ in range(12)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(sorted(results).count(201), 3, results)
+
+    def test_concurrent_enrollments_single_prompt(self):
+        results = []
+        threads = [threading.Thread(target=lambda: results.append(
+            self.api().call("POST", "/v1/enroll", {"enroll_id": os.urandom(16).hex()})[0])) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(results.count(202), 1, results)
+        self.assertEqual(len(self.bot.sent), 1)
+
+    def test_revoke_then_reenroll_survives_sweep(self):
+        eid = os.urandom(16).hex()
+        self.api().call("POST", "/v1/enroll", {"enroll_id": eid})
+        self.tap(f"e:{eid}")  # approved, token never collected
+        self.assertEqual(self.store.revoke("alpha")[0], True)
+        self.assertIsNone(self.store.enrollment(eid)["token_once"])
+        self.clock[0] += 5
+        token = self.enroll()
+        self.clock[0] += 700
+        self.store.sweep()
+        self.assertIsNotNone(self.store.host("nodeA"))
+        self.assertEqual(self.request(token)[1], 201)
+
+    def test_group_chat_commands_ignored(self):
+        self.hub.handle_update({"update_id": 2, "message": {
+            "from": {"id": APPROVER}, "chat": {"id": APPROVER, "type": "group"}, "text": "/hosts"}})
+        self.assertEqual(self.bot.sent, [])
+
+    def test_poller_survives_errors(self):
+        calls = {"n": 0}
+
+        def get_updates(offset, timeout=25):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise TelegramError("getUpdates", 409, "Conflict")
+            if calls["n"] == 2:
+                return [{"update_id": 41, "message": {"from": {"id": APPROVER},
+                                                      "chat": {"id": APPROVER, "type": "private"}, "text": "/hosts"}}]
+            self.hub.stop.set()
+            return []
+
+        self.bot.get_updates = get_updates
+        with mock.patch.object(self.hub.stop, "wait", lambda t=None: self.hub.stop.is_set()):
+            self.hub.poller()
+        self.assertEqual(self.store.kv_get("tg_offset"), "42")
+        self.assertIn("No hosts", self.bot.sent[-1]["text"])
+
+
+class StoreTest(unittest.TestCase):
+    def test_failed_begin_does_not_leak_lock(self):
+        import sqlite3
+        with tempfile.TemporaryDirectory() as d:
+            store = Store(Path(d) / "hub.db")
+            store._db.execute("PRAGMA busy_timeout=100")
+            other = sqlite3.connect(str(Path(d) / "hub.db"), isolation_level=None)
+            other.execute("BEGIN IMMEDIATE")  # e.g. an admin CLI write in progress
+            r = {"id": "0" * 32, "stable_id": "n", "host": "h", "user": "u", "cwd": "/", "argv": ["/bin/true"],
+                 "real_path": "/bin/true", "reason": "", "warnings": [], "stdin": "none", "created_at": 0,
+                 "expires_at": 60}
+            with self.assertRaises(sqlite3.OperationalError):
+                store.create_request(r, 3)
+            other.execute("ROLLBACK")
+            other.close()
+            done = []
+            t = threading.Thread(target=lambda: done.append(store.create_request(r, 3)))
+            t.start()
+            t.join(3)
+            self.assertEqual(done, ["created"])  # the lock was released after the failed BEGIN
+            store.close()
+
+
+class RenderTest(unittest.TestCase):
+    def test_visible_escapes_spoofing(self):
+        self.assertEqual(render.visible("a‮b"), "a\\u202eb")
+        self.assertEqual(render.visible("x\ny\r\x1b"), "x\\x0ay\\x0d\\x1b")
+        self.assertEqual(render.visible("a\\b"), "a\\\\b")
+        self.assertEqual(render.visible("zero​width nbsp"), "zero\\u200bwidth\\xa0nbsp")
+
+    def test_command_line_and_html(self):
+        line = render.command_line(["/bin/echo", "a b", "<x>&"])
+        self.assertEqual(line, "/bin/echo 'a b' '<x>&'")
+        row = {"argv": json.dumps(["/bin/echo", "<b>"]), "warnings": json.dumps(["w<1>"]), "host": "h", "user": "u",
+               "real_path": "/usr/bin/echo", "cwd": "/", "reason": "r&d", "status": "pending", "expires_at": 0,
+               "id": "0" * 32, "decided_by": None, "decided_at": None, "exit_code": None}
+        text = render.request_text(row)
+        self.assertIn("&lt;b&gt;", text)
+        self.assertIn("r&amp;d", text)
+        self.assertIn("w&lt;1&gt;", text)
+        self.assertIn("runs <code>/usr/bin/echo</code>", text)
+
+
+class ClientTest(unittest.TestCase):
+    def test_help_and_usage_codes(self):
+        with self.assertRaises(client.Abort) as cm:
+            client.main(["--help"])  # works unprivileged
+        self.assertEqual(cm.exception.code, 0)
+        text = str(cm.exception)
+        for needle in ("Exit status", "--stdin", "NO shell", str(client.EX_NOPERM), "For agents"):
+            self.assertIn(needle, text)
+        self.assertTrue(all(len(line) <= 80 for line in text.splitlines()), "help wider than 80 columns")
+        for bad in (["--ttl", "5s", "id"], ["--bogus", "id"], []):
+            with self.assertRaises(client.Abort) as cm:
+                client.parse_args(bad)
+            self.assertEqual(cm.exception.code, client.EX_USAGE)
+        # after --, -h belongs to the command
+        self.assertEqual(client.parse_args(["--", "ls", "-h"])[3], ["ls", "-h"])
+        self.assertEqual(client.parse_args(["ls", "-h"])[3], ["ls", "-h"])
+
+    def test_parse_args(self):
+        self.assertEqual(client.parse_args(["id"]), ("", 600, False, ["id"]))
+        self.assertEqual(client.parse_args(["--reason", "x", "--ttl", "2m", "--stdin", "--", "rm", "--", "-f"]),
+                         ("x", 120, True, ["rm", "--", "-f"]))
+        self.assertEqual(client.parse_args(["--reason=y", "ls", "--reason", "z"]),
+                         ("y", 600, False, ["ls", "--reason", "z"]))
+        for bad in ([], ["--bogus", "id"], ["--ttl", "5s", "id"], ["--ttl", "2d", "id"], ["--reason"]):
+            with self.assertRaises(client.Abort):
+                client.parse_args(bad)
+
+    def test_resolve(self):
+        self.assertEqual(client.resolve("sh", "/"), "/usr/bin/sh" if os.path.exists("/usr/bin/sh") else "/bin/sh")
+        self.assertIsNone(client.resolve("definitely-not-a-command-xyz", "/"))
+        self.assertEqual(client.resolve("./sh", "/bin"), "/bin/sh")
+
+    def test_warnings(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "pkg.deb"
+            f.write_text("x")
+            w = client.compute_warnings(["/usr/bin/dpkg", "-i", str(f)], "/usr/bin/dpkg", d, "piped")
+            self.assertTrue(any("user-writable" in x and "pkg.deb" in x for x in w), w)
+            self.assertTrue(any("piped stdin" in x for x in w), w)
+            w = client.compute_warnings(["/usr/bin/bash", "-c", "id"], "/usr/bin/bash", "/", "tty")
+            self.assertTrue(any("shell" in x for x in w), w)
+            w = client.compute_warnings([str(f)], str(f), d, "none")
+            self.assertTrue(any("not root-controlled" in x for x in w), w)
+            w = client.compute_warnings(["/usr/bin/id"], "/usr/bin/id", "/", "none")
+            self.assertEqual(w, [])
+            dangling = Path(d) / "later"
+            os.symlink("/tmp/does-not-exist-yet-xyz", dangling)
+            w = client.compute_warnings(["/usr/bin/cp", "/etc/hostname", str(dangling)], "/usr/bin/cp", "/", "none")
+            self.assertTrue(any("later" in x for x in w), w)
+            # root-owned symlink in a root directory pointing at a user-writable target
+            self.assertTrue(client.user_writable(str(f)))
+            self.assertFalse(client.user_writable("/etc/hostname"))
+
+    def test_clean_env_drops_proxies(self):
+        with mock.patch.dict(os.environ, {"http_proxy": "http://127.0.0.1:9", "TERM": "xterm-256color",
+                                          "LD_PRELOAD": "/tmp/x.so", "SUDO_USER": "k"}):
+            env = client.clean_env()
+        self.assertNotIn("http_proxy", env)
+        self.assertNotIn("LD_PRELOAD", env)
+        self.assertEqual(env["TERM"], "xterm-256color")
+        with mock.patch.dict(os.environ, {"TERM": "../../evil"}):
+            self.assertNotIn("TERM", client.clean_env())
+
+    def test_client_ignores_proxy_env(self):
+        # A proxy variable pointing at a dead port must not affect the client's connection.
+        with mock.patch.dict(os.environ, {"http_proxy": "http://127.0.0.1:9", "HTTP_PROXY": "http://127.0.0.1:9"}):
+            with self.assertRaises(OSError):
+                client.Hub("127.0.0.1", 1, "t").call("GET", "/v1/ping", timeout=2)  # refused directly, no proxy
+
+
+class TelegramTest(unittest.TestCase):
+    def test_encode(self):
+        self.assertEqual(_encode(True), "true")
+        self.assertEqual(_encode({"a": [1]}), '{"a":[1]}')
+
+    def test_errors_hide_token(self):
+        bot = Bot("123456:SECRETSECRET", api_base="http://127.0.0.1:1")
+        with self.assertRaises(TelegramError) as cm:
+            bot.call("getMe", timeout=2)
+        self.assertNotIn("SECRET", str(cm.exception))
+        self.assertNotIn("SECRET", repr(bot))
+
+
+class TailscaleTest(unittest.TestCase):
+    def test_parse_and_membership(self):
+        p = parse_whois({"Node": {"StableID": "n1", "Name": f"alpha.{SUFFIX}.", "Tags": ["tag:b", "tag:a"]},
+                         "UserProfile": {"LoginName": "me@x"}})
+        self.assertEqual(p.tags, ("tag:a", "tag:b"))
+        self.assertTrue(p.in_tailnet(SUFFIX))
+        self.assertFalse(Peer("n", f"a.b.{SUFFIX}", "", (), "").in_tailnet(SUFFIX))
+        self.assertFalse(Peer("n", f"evil{SUFFIX}", "", (), "").in_tailnet(SUFFIX))
+        self.assertFalse(FOREIGN.in_tailnet(SUFFIX))
+        with self.assertRaises(TailscaleError):
+            parse_whois({"Node": {}})
+
+
+if __name__ == "__main__":
+    unittest.main()

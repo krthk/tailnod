@@ -1,0 +1,40 @@
+[Unit]
+Description=tailnod hub (Telegram approval of sudo requests from tailnet hosts)
+Documentation=https://github.com/krthk/tailnod
+Wants=network-online.target
+After=network-online.target tailscaled.service
+
+[Service]
+Type=simple
+User=tailnod
+Group=tailnod
+# Fail closed if the state directory is missing or not ours (e.g. its dataset is not mounted).
+ExecStartPre=/usr/bin/test -d @STATE_DIR@ -a -O @STATE_DIR@
+ExecStart=/usr/bin/python3 -I /usr/local/lib/tailnod-hub/bin/tailnod-hub serve
+LoadCredential=bot.token:/etc/tailnod-hub/bot.token
+Restart=always
+RestartSec=5
+UMask=0077
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=@STATE_DIR@
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,494 @@
+#!/usr/bin/python3 -I
+"""tailnod client: ask the hub for approval, then run exactly this command as root.
+
+This file is the only NOPASSWD sudoers target. It is self-contained, takes no
+configuration from the environment, and has no administrative subcommands.
+Usage (through the wrapper): nod [--reason TEXT] [--ttl 10m] [--stdin] [--] COMMAND [ARGS...]
+Run `nod --help` for the full user-facing description, including exit codes.
+
+stdin: a terminal is passed through. Anything else (pipe, file, socket) is replaced
+by /dev/null unless --stdin is given, in which case the approver is warned that the
+command reads input they cannot see.
+"""
+
+from __future__ import annotations
+
+import http.client
+import json
+import os
+import re
+import secrets
+import signal
+import stat
+import subprocess
+import sys
+import time
+
+CONFIG_PATH = "/etc/tailnod/client.json"
+TOKEN_PATH = "/etc/tailnod/token"
+SECURE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+DEFAULT_TTL = 600
+MAX_TTL = 3600
+MIN_TTL = 30
+WAIT = 25
+USER_RE = re.compile(r"^[a-z_][a-z0-9_.-]{0,31}\$?$")
+TERM_RE = re.compile(r"^[A-Za-z0-9_.+-]{1,64}$")
+SHELLISH = re.compile(
+    r"^(sh|bash|dash|zsh|fish|ksh|mksh|csh|tcsh|busybox|env|xargs|find|sudo|su|doas|runuser|setpriv|"
+    r"awk|gawk|mawk|nawk|make|perl[0-9.]*|ruby[0-9.]*|node|nodejs|python[0-9.]*|php[0-9.]*|lua[0-9.]*|"
+    r"tclsh[0-9.]*|nsenter|chroot|systemd-run|unshare|watch|nohup|timeout|nice|ionice|setsid|stdbuf|"
+    r"strace|ltrace|gdb|vi|vim|nvim|nano|emacs|less|more|man|git)$"
+)
+USAGE = "usage: nod [--reason TEXT] [--ttl DURATION] [--stdin] [--] COMMAND [ARGS...]"
+
+# nod's own outcomes use sysexits-style codes so they can be told apart from the
+# command's exit status. Each is announced by a "nod: ..." line on stderr.
+EX_USAGE = 64        # bad arguments, or the hub rejected the request as malformed or too long
+EX_UNAVAILABLE = 69  # hub unreachable, unverifiable, or Telegram down
+EX_TEMPFAIL = 75     # no decision in time, too many open requests, lost contact
+EX_NOPERM = 77       # the approver rejected the request
+EX_CONFIG = 78       # host not enrolled or not run through the nod wrapper
+EX_CANCELLED = 130   # interrupted (Ctrl-C, SIGTERM, SIGHUP) while waiting
+
+HELP = f"""{USAGE}
+
+Ask the tailnet's approver (in Telegram) to run ONE command as root on this
+host. nod blocks until the request is approved, rejected or expires. Approved,
+it runs the command exactly once and exits with the command's exit status.
+
+Options:
+  -r, --reason TEXT  why the command is needed; shown to the approver. Always
+                     give one: a specific reason is approved faster.
+  --ttl DURATION     how long the request waits for a decision: 90s, 10m, 1h
+                     (default {DEFAULT_TTL // 60}m, min {MIN_TTL}s, max {MAX_TTL // 60}m).
+  --stdin            pass piped or redirected stdin to the command. The
+                     approver is warned that it reads input they cannot see.
+  --                 end of options; everything after it is the command.
+  -h, --help         show this help (works without sudo or enrollment).
+
+How the command runs:
+  - Directly via exec, as root, in the current directory. There is NO shell:
+    pipes, redirects, globs, ~, $VARS and && are not interpreted. Instead of
+    `nod echo x > /etc/f`, use `printf 'x\\n' | nod --stdin tee /etc/f`.
+    `nod sh -c '...'` works but the approver is warned the arguments do not
+    show what runs, so prefer a direct command.
+  - The program is looked up on root's secure PATH (/usr/local/sbin,
+    /usr/local/bin, /usr/sbin, /usr/bin, /sbin, /bin) or given as a path.
+    Your PATH and environment are NOT passed: the command gets a clean root
+    environment (HOME=/root, LANG=C.UTF-8, TERM, pagers off). If it needs a
+    variable, use `env VAR=x CMD` and say why in the reason.
+  - stdin: a terminal is passed through. Anything else (pipe, file, socket) is
+    replaced by /dev/null unless --stdin is given; `nod tee FILE` without
+    --stdin would empty FILE.
+  - stdout and stderr go straight through. nod's own messages are on stderr,
+    prefixed "nod:". "nod: approved; running" marks the point after which
+    the exit status is the command's own.
+  - The approver is warned about shells and interpreters, programs or path
+    arguments the requesting user could modify, and piped stdin.
+
+Exit status:
+  0-255  the command's own status, once "nod: approved; running" is printed
+         (126 cannot execute, 127 not found, 128+N killed by signal N)
+  {EX_USAGE}     bad arguments, or the request was refused as malformed or too long
+  {EX_UNAVAILABLE}     hub unreachable or unverifiable, or Telegram down; nothing ran
+  {EX_TEMPFAIL}     no decision before the TTL, or too many open requests; nothing ran
+  {EX_NOPERM}     REJECTED by the approver; nothing ran. Do not retry it.
+  {EX_CONFIG}     this host is not enrolled, or nod was not run via the wrapper
+  {EX_CANCELLED}    interrupted while waiting; the request was withdrawn
+
+For agents and scripts:
+  - Use nod only for the steps that need root; read, diff and build as
+    yourself. Each request is one command and each approval runs it once.
+  - Expect to wait minutes: a human approves on their phone. Set your tool or
+    command timeout to at least the TTL plus a minute (default {DEFAULT_TTL // 60}m -> 11m),
+    or run nod in the background and wait for it.
+  - Killing nod while it waits withdraws the request (exit {EX_CANCELLED}).
+  - On {EX_NOPERM}, stop and report; never resubmit the same command. On {EX_TEMPFAIL}, ask
+    the user before trying again. On {EX_UNAVAILABLE} or {EX_CONFIG}, report the problem.
+  - At most 3 requests per host may wait at once.
+  - Prefer non-interactive commands and flags (-y, --no-pager); editors and
+    interactive shells need a terminal and get extra scrutiny.
+
+Examples:
+  nod --reason "restart nginx after config change" systemctl restart nginx
+  nod -r "read the failing unit's logs" journalctl -u foo --since -1h --no-pager
+  nod --ttl 30m -r "install htop" apt-get install -y htop
+  cat new.conf | nod --stdin -r "install reviewed config" tee /etc/foo.conf
+"""
+
+
+class Abort(Exception):
+    def __init__(self, message: str, code: int = 1):
+        super().__init__(message)
+        self.code = code
+
+
+class Interrupted(Exception):
+    pass
+
+
+def say(msg: str) -> None:
+    print(f"nod: {msg}", file=sys.stderr, flush=True)
+
+
+# ---- argument handling ------------------------------------------------------------------
+
+
+def parse_duration(text: str) -> int:
+    m = re.fullmatch(r"([0-9]{1,5})([smh]?)", text.strip())
+    if not m:
+        raise Abort(f"bad duration {text!r} (use e.g. 90s, 10m, 1h)", EX_USAGE)
+    return int(m.group(1)) * {"": 1, "s": 1, "m": 60, "h": 3600}[m.group(2)]
+
+
+def parse_args(args: list[str]) -> tuple[str, int, bool, list[str]]:
+    reason, ttl, use_stdin = "", DEFAULT_TTL, False
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--":
+            i += 1
+            break
+        if a in ("-h", "--help"):
+            raise Abort(HELP.rstrip("\n"), 0)
+        if a == "--stdin":
+            use_stdin = True
+            i += 1
+            continue
+        if a in ("--reason", "-r", "--ttl"):
+            if i + 1 >= len(args):
+                raise Abort(f"{a} needs a value\n{USAGE}", EX_USAGE)
+            if a == "--ttl":
+                ttl = parse_duration(args[i + 1])
+            else:
+                reason = args[i + 1]
+            i += 2
+            continue
+        if a.startswith("--reason="):
+            reason = a.split("=", 1)[1]
+        elif a.startswith("--ttl="):
+            ttl = parse_duration(a.split("=", 1)[1])
+        elif a.startswith("-"):
+            raise Abort(f"unknown option {a}\n{USAGE}\n(see nod --help)", EX_USAGE)
+        else:
+            break
+        i += 1
+    command = args[i:]
+    if not command:
+        raise Abort(f"{USAGE}\n(see nod --help)", EX_USAGE)
+    if not MIN_TTL <= ttl <= MAX_TTL:
+        raise Abort(f"--ttl must be between {MIN_TTL}s and {MAX_TTL // 60}m", EX_USAGE)
+    return reason, ttl, use_stdin, command
+
+
+def resolve(cmd: str, cwd: str) -> str | None:
+    if "/" in cmd:
+        path = cmd if cmd.startswith("/") else os.path.join(cwd, cmd)
+        path = os.path.normpath(path)
+        return path if os.path.isfile(path) and os.access(path, os.X_OK) else None
+    for d in SECURE_PATH.split(":"):
+        path = os.path.join(d, cmd)
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return None
+
+
+# ---- warnings ------------------------------------------------------------------------------
+
+
+def root_controlled(path: str) -> bool:
+    """True if the path and all its parents are root-owned and not group/other writable."""
+    p = path
+    while True:
+        try:
+            st = os.lstat(p)
+        except OSError:
+            return False
+        if st.st_uid != 0 or (st.st_mode & 0o022 and not stat.S_ISLNK(st.st_mode)):
+            return False
+        parent = os.path.dirname(p)
+        if parent == p:
+            return True
+        p = parent
+
+
+def user_writable(path: str) -> bool:
+    """The path (or what it points to) or its parent directory is not root-controlled."""
+    for p, follow in ((path, False), (path, True), (os.path.dirname(path) or "/", True)):
+        try:
+            st = os.stat(p) if follow else os.lstat(p)
+        except OSError:
+            if follow and p == path:
+                return True  # dangling symlink: its target can be created later
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            if st.st_uid != 0:
+                return True
+            continue
+        if st.st_uid != 0 or st.st_mode & 0o022:
+            return True
+    return False
+
+
+def path_args(argv: list[str], cwd: str):
+    for a in argv[1:]:
+        candidate = a.split("=", 1)[1] if a.startswith("-") and "=" in a else a
+        if not candidate or candidate.startswith("-"):
+            continue
+        p = candidate if candidate.startswith("/") else os.path.join(cwd, candidate)
+        if os.path.lexists(p):
+            yield candidate, os.path.normpath(p)
+
+
+def compute_warnings(argv: list[str], real_path: str, cwd: str, stdin_mode: str) -> list[str]:
+    warnings = []
+    names = {os.path.basename(argv[0]), os.path.basename(real_path)}
+    if any(SHELLISH.match(n) for n in names):
+        warnings.append("runs a shell, interpreter or wrapper: the arguments may not show what it will do")
+    if not root_controlled(real_path):
+        warnings.append("the program is not root-controlled: it could be changed after approval")
+    flagged = [shown for shown, p in path_args(argv, cwd) if user_writable(p)]
+    if flagged:
+        shown = ", ".join(flagged[:3]) + (f" (+{len(flagged) - 3} more)" if len(flagged) > 3 else "")
+        warnings.append(f"user-writable file arguments could change after approval: {shown}"[:300])
+    if stdin_mode == "piped":
+        warnings.append("the command reads piped stdin (--stdin): its content is not shown here")
+    return warnings
+
+
+def clean_env() -> dict[str, str]:
+    env = {
+        "PATH": SECURE_PATH,
+        "LANG": "C.UTF-8",
+        "HOME": "/root",
+        "USER": "root",
+        "LOGNAME": "root",
+        "SHELL": "/bin/sh",
+        "PAGER": "cat",
+        "GIT_PAGER": "cat",
+        "SYSTEMD_PAGER": "",
+        "SUDO_USER": os.environ.get("SUDO_USER", ""),
+    }
+    term = os.environ.get("TERM", "")
+    if TERM_RE.match(term):
+        env["TERM"] = term
+    return env
+
+
+# ---- hub access ----------------------------------------------------------------------------
+
+
+class Hub:
+    def __init__(self, ip: str, port: int, token: str):
+        self.ip, self.port, self.token = ip, port, token
+
+    def call(self, method: str, path: str, body: dict | None = None, timeout: float = 10.0) -> tuple[int, dict]:
+        # http.client never consults proxy environment variables.
+        conn = http.client.HTTPConnection(self.ip, self.port, timeout=timeout)
+        try:
+            data = json.dumps(body).encode() if body is not None else None
+            headers = {"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"}
+            conn.request(method, path, body=data, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read(65536)
+            try:
+                payload = json.loads(raw) if raw else {}
+            except json.JSONDecodeError:
+                payload = {}
+            return resp.status, payload if isinstance(payload, dict) else {}
+        finally:
+            conn.close()
+
+
+def load_config() -> tuple[dict, str]:
+    try:
+        with open(CONFIG_PATH) as f:
+            cfg = json.load(f)
+        with open(TOKEN_PATH) as f:
+            token = f.read().strip()
+    except FileNotFoundError as e:
+        raise Abort(f"{e.filename} missing: this host is not enrolled (re-run the installer)", EX_CONFIG)
+    if not isinstance(cfg, dict) or not all(k in cfg for k in ("hub_ip", "hub_port", "hub_stable_id")):
+        raise Abort(f"{CONFIG_PATH} is incomplete; re-run the installer", EX_CONFIG)
+    return cfg, token
+
+
+def verify_hub(cfg: dict) -> None:
+    """Refuse unless the local tailscaled says the pinned IP belongs to the pinned hub node."""
+    ts = resolve("tailscale", "/")
+    if not ts:
+        raise Abort("tailscale CLI not found", EX_UNAVAILABLE)
+    try:
+        out = subprocess.run(
+            [ts, "whois", "--json", "--", str(cfg["hub_ip"])],
+            capture_output=True, text=True, timeout=10, env=clean_env(), stdin=subprocess.DEVNULL,
+        )
+        data = json.loads(out.stdout or "{}") if out.returncode == 0 else {}
+        stable_id = ((data.get("Node") if isinstance(data, dict) else None) or {}).get("StableID")
+    except (subprocess.TimeoutExpired, json.JSONDecodeError, OSError, AttributeError):
+        stable_id = None
+    if not stable_id or stable_id != cfg["hub_stable_id"]:
+        raise Abort("cannot verify the hub through Tailscale (is Tailscale up?); use sudo instead", EX_UNAVAILABLE)
+
+
+# ---- main flow ---------------------------------------------------------------------------------
+
+
+def wait_for_decision(hub: Hub, rid: str, expires_at: int) -> str:
+    backoff = 1.0
+    while True:
+        try:
+            status, body = hub.call("GET", f"/v1/requests/{rid}?wait={WAIT}", timeout=WAIT + 10)
+        except (OSError, http.client.HTTPException):
+            status, body = 0, {}
+        if status == 200:
+            backoff = 1.0
+            if body.get("status") and body["status"] != "pending":
+                return str(body["status"])
+            continue
+        if status in (401, 403, 404):
+            raise Abort(f"hub refused the status check ({status}): {body.get('error', '')}", EX_UNAVAILABLE)
+        # Network error or 5xx: back off, but give up once the request must have expired.
+        if time.time() > expires_at + 30:
+            raise Abort("lost contact with the hub; the request has expired", EX_TEMPFAIL)
+        time.sleep(backoff)
+        backoff = min(backoff * 2, 10.0)
+
+
+def cancel(hub: Hub, rid: str) -> None:
+    try:
+        hub.call("POST", f"/v1/requests/{rid}/cancel", {}, timeout=5)
+    except (OSError, http.client.HTTPException):
+        pass
+
+
+def run_approved(hub: Hub, rid: str, argv: list[str], real_path: str, stdin_mode: str) -> int:
+    status, body = 0, {}
+    for attempt in range(3):  # /started is idempotent for this host
+        try:
+            status, body = hub.call("POST", f"/v1/requests/{rid}/started", {})
+            if status < 500:
+                break
+        except (OSError, http.client.HTTPException):
+            pass
+        time.sleep(1 + attempt)
+    if status != 200:
+        raise Abort(f"hub did not confirm the start; nothing ran: {body.get('error', status or 'unreachable')}", EX_TEMPFAIL)
+    child: subprocess.Popen | None = None
+    caught: list[int] = []
+
+    def forward(signum, _frame):
+        if child is None:
+            caught.append(signum)
+            return
+        try:
+            child.send_signal(signum)
+        except ProcessLookupError:
+            pass
+
+    # With a terminal, Ctrl-C reaches the child directly (same foreground process
+    # group), so we only swallow it. Without one (agents), signals arrive at us
+    # alone and are forwarded. Python-level handlers reset to default in the child.
+    interactive = os.isatty(0)
+    signal.signal(signal.SIGINT, (lambda *_: None) if interactive else forward)
+    signal.signal(signal.SIGTERM, forward)
+    signal.signal(signal.SIGHUP, forward)
+    stdin = subprocess.DEVNULL if stdin_mode == "none" else None
+    try:
+        child = subprocess.Popen(argv, executable=real_path, env=clean_env(), close_fds=True,
+                                 restore_signals=True, stdin=stdin)
+    except OSError as e:
+        say(f"cannot execute {real_path}: {e.strerror}")
+        code = 127 if isinstance(e, FileNotFoundError) else 126
+    else:
+        for signum in caught:
+            try:
+                child.send_signal(signum)
+            except ProcessLookupError:
+                pass
+        code = child.wait()
+        code = 128 - code if code < 0 else code
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, signal.SIG_DFL)
+    for _ in range(3):
+        try:
+            status, _ = hub.call("POST", f"/v1/requests/{rid}/result", {"exit_code": code})
+            if status in (200, 409):
+                break
+        except (OSError, http.client.HTTPException):
+            time.sleep(1)
+    return code
+
+
+def main(args: list[str]) -> int:
+    os.umask(0o022)
+    # Parse first so --help and usage errors work unprivileged (the wrapper runs --help without sudo).
+    reason, ttl, use_stdin, command = parse_args(args)
+    if os.geteuid() != 0:
+        raise Abort("must run through sudo (use the nod command)", EX_CONFIG)
+    user = os.environ.get("SUDO_USER", "")
+    if not USER_RE.match(user) or user == "root":
+        raise Abort("run this through the nod command as a normal user", EX_CONFIG)
+    cwd = os.getcwd()
+    abs_path = resolve(command[0], cwd)
+    if not abs_path:
+        raise Abort(f"{command[0]}: command not found on {SECURE_PATH}", 127)
+    real_path = os.path.realpath(abs_path)
+    argv = [abs_path, *command[1:]]
+    stdin_mode = "tty" if os.isatty(0) else ("piped" if use_stdin else "none")
+    if stdin_mode == "none":
+        try:
+            mode = os.fstat(0).st_mode
+        except OSError:
+            mode = 0
+        if stat.S_ISFIFO(mode) or stat.S_ISREG(mode):
+            say("note: piped input is NOT passed to the command (it gets /dev/null); use --stdin to pass it")
+    cfg, token = load_config()
+    verify_hub(cfg)
+    hub = Hub(str(cfg["hub_ip"]), int(cfg["hub_port"]), token)
+    rid = secrets.token_hex(16)
+    body = {
+        "id": rid, "user": user, "cwd": cwd, "argv": argv, "real_path": real_path, "reason": reason,
+        "ttl": ttl, "warnings": compute_warnings(argv, real_path, cwd, stdin_mode), "stdin": stdin_mode,
+    }
+
+    def interrupted(*_):
+        raise Interrupted()
+
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, interrupted)
+    created = False
+    try:
+        try:
+            status, resp = hub.call("POST", "/v1/requests", body)
+        except (OSError, http.client.HTTPException):
+            raise Abort("hub unreachable; use sudo instead", EX_UNAVAILABLE)
+        if status != 201:
+            code = {400: EX_USAGE, 401: EX_CONFIG, 429: EX_TEMPFAIL}.get(status, EX_UNAVAILABLE)
+            raise Abort(f"hub refused the request ({status}): {resp.get('error', '')}", code)
+        created = True
+        expires_at = int(resp.get("expires_at") or time.time() + ttl)
+        say(f"waiting for approval in Telegram (expires {time.strftime('%H:%M', time.localtime(expires_at))})")
+        decision = wait_for_decision(hub, rid, expires_at)
+        if decision == "rejected":
+            raise Abort("request rejected by the approver; nothing ran (do not retry)", EX_NOPERM)
+        if decision != "approved":
+            raise Abort(f"request {decision}; nothing ran", EX_TEMPFAIL)
+        say("approved; running")
+        return run_approved(hub, rid, argv, real_path, stdin_mode)
+    except Interrupted:
+        if created:
+            cancel(hub, rid)
+        say("cancelled; nothing ran")
+        return EX_CANCELLED
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except Abort as e:
+        if e.code == 0:
+            print(str(e))
+        else:
+            say(str(e))
+        sys.exit(e.code)

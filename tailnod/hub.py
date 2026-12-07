@@ -1,0 +1,603 @@
+"""tailnod hub: HTTP API on the tailnet, single Telegram poller, sweeper."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import html
+import ipaddress
+import json
+import queue
+import re
+import secrets
+import threading
+import time
+from dataclasses import dataclass, field
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Callable
+from urllib.parse import parse_qs, urlsplit
+
+from . import render
+from .store import START_GRACE, Store
+from .tailscale import Peer, TailscaleError
+from .telegram import Bot, TelegramError
+
+HEX32 = re.compile(r"^[0-9a-f]{32}$")
+MAX_BODY = 64 * 1024
+MAX_WAIT = 25
+ENROLL_TTL = 600
+ENROLL_COOLDOWN = 60
+MAX_OPEN_PER_HOST = 3
+MAX_TTL = 3600
+MIN_TTL = 30
+MAX_HANDLERS = 32
+
+
+def log(event: str, **fields: Any) -> None:
+    print(json.dumps({"event": event, **fields}, sort_keys=True, default=str), flush=True)
+
+
+def token_hash(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+class HTTPError(Exception):
+    def __init__(self, status: int, message: str):
+        self.status = status
+        self.message = message
+
+
+@dataclass
+class HubConfig:
+    approver_id: int
+    chat_id: int
+    bind_ip: str
+    port: int
+    tailnet_suffix: str
+    hub_stable_id: str
+    client_dir: Path  # holds `run` and `install.sh.in`
+
+
+@dataclass
+class Hub:
+    cfg: HubConfig
+    store: Store
+    bot: Bot
+    whois: Callable[[str], Peer]
+    changed: threading.Condition = field(default_factory=threading.Condition)
+    edits: "queue.Queue[tuple[str, str]]" = field(default_factory=queue.Queue)
+    stop: threading.Event = field(default_factory=threading.Event)
+
+    # ---- shared helpers ------------------------------------------------------
+
+    def notify(self, kind: str | None = None, ident: str | None = None) -> None:
+        if kind and ident:
+            self.edits.put((kind, ident))
+        with self.changed:
+            self.changed.notify_all()
+
+    def wait_for(self, read: Callable[[], Any], done: Callable[[Any], bool], wait: float) -> Any:
+        """Long-poll: return read() once done(value) holds or `wait` seconds pass."""
+        deadline = time.monotonic() + wait
+        with self.changed:
+            while True:
+                value = read()
+                remaining = deadline - time.monotonic()
+                if done(value) or remaining <= 0 or self.stop.is_set():
+                    return value
+                self.changed.wait(min(remaining, 5.0))
+
+    def peer_for(self, addr: str) -> Peer:
+        try:
+            ip = ipaddress.ip_address(addr)
+        except ValueError:
+            raise HTTPError(403, "bad peer address")
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+            ip = ip.ipv4_mapped
+        try:
+            peer = self.whois(str(ip))
+        except TailscaleError:
+            raise HTTPError(403, "not a tailnet peer")
+        if not peer.in_tailnet(self.cfg.tailnet_suffix):
+            raise HTTPError(403, "peer is not in this tailnet")
+        return peer
+
+    def authenticate(self, peer: Peer, auth_header: str | None):
+        host = self.store.host(peer.stable_id)
+        if not host:
+            raise HTTPError(401, "host is not enrolled")
+        token = ""
+        if auth_header and auth_header.startswith("Bearer "):
+            token = auth_header[7:].strip()
+        if not token or not hmac.compare_digest(token_hash(token), host["token_hash"]):
+            raise HTTPError(401, "bad host token")
+        return host
+
+    # ---- telegram rendering ---------------------------------------------------
+
+    def refresh(self, kind: str, ident: str) -> None:
+        if kind == "req":
+            row = self.store.request(ident)
+            if row and row["msg_id"]:
+                self.bot.edit(self.cfg.chat_id, row["msg_id"], render.request_text(row), render.request_buttons(row))
+        elif kind == "enr":
+            row = self.store.enrollment(ident)
+            if row and row["msg_id"]:
+                self.bot.edit(self.cfg.chat_id, row["msg_id"], render.enrollment_text(row), render.enrollment_buttons(row))
+
+    def edit_worker(self) -> None:
+        """Serialise message edits; always render from the current DB row."""
+        while not self.stop.is_set():
+            try:
+                job = self.edits.get(timeout=1)
+            except queue.Empty:
+                continue
+            pending = {job}
+            while True:  # coalesce queued duplicates
+                try:
+                    pending.add(self.edits.get_nowait())
+                except queue.Empty:
+                    break
+            for kind, ident in pending:
+                try:
+                    self.refresh(kind, ident)
+                except TelegramError as e:
+                    log("telegram_edit_failed", kind=kind, id=ident, status=e.status, error=e.description)
+                    if e.retry_after:
+                        self.stop.wait(min(int(e.retry_after), 60))
+                        self.edits.put((kind, ident))
+
+    # ---- API: enrollment ------------------------------------------------------
+
+    def api_enroll(self, peer: Peer, body: dict) -> tuple[int, dict]:
+        enroll_id = body.get("enroll_id")
+        if not isinstance(enroll_id, str) or not HEX32.match(enroll_id):
+            raise HTTPError(400, "enroll_id must be 32 lowercase hex characters")
+        result = self.store.create_enrollment(enroll_id, peer, ENROLL_TTL, ENROLL_COOLDOWN)
+        if result == "enrolled":
+            raise HTTPError(409, "host is already enrolled; revoke it on the hub first")
+        if result == "pending":
+            raise HTTPError(409, "an enrollment for this host is already pending")
+        if result == "cooldown":
+            raise HTTPError(429, "enrollment was just rejected; try again in a minute")
+        if result != "created":
+            raise HTTPError(409, "duplicate enroll_id")
+        row = self.store.enrollment(enroll_id)
+        try:
+            msg = self.bot.send(self.cfg.chat_id, render.enrollment_text(row), render.enrollment_buttons(row))
+        except TelegramError as e:
+            self.store.set_enrollment_msg(enroll_id, None, failed=True)
+            log("telegram_send_failed", kind="enroll", status=e.status, error=e.description)
+            raise HTTPError(502, "could not reach Telegram")
+        self.store.set_enrollment_msg(enroll_id, msg["message_id"])
+        if self.store.enrollment(enroll_id)["status"] != "pending":  # decided while we were sending
+            self.notify("enr", enroll_id)
+        log("enroll_requested", host=peer.name, stable_id=peer.stable_id, owner=peer.owner, tags=list(peer.tags))
+        return 202, {"status": "pending", "expires_in": ENROLL_TTL}
+
+    def api_enroll_status(self, peer: Peer, enroll_id: str, wait: float) -> tuple[int, dict]:
+        row = self.store.enrollment(enroll_id)
+        if not row or row["stable_id"] != peer.stable_id:
+            raise HTTPError(404, "no such enrollment")
+        row = self.wait_for(lambda: self.store.enrollment(enroll_id), lambda r: r["status"] != "pending", wait)
+        if row["status"] == "approved":
+            token = self.store.collect_enrollment_token(enroll_id)
+            if token:
+                log("enroll_collected", host=row["name"], stable_id=row["stable_id"])
+                self.notify("enr", enroll_id)
+                return 200, {"status": "approved", "token": token}
+        return 200, {"status": row["status"]}
+
+    # ---- API: requests ----------------------------------------------------------
+
+    def api_create(self, peer: Peer, host, body: dict) -> tuple[int, dict]:
+        r = validate_request(body)
+        now = self.store.now()
+        r.update(stable_id=peer.stable_id, host=peer.short_name, created_at=now, expires_at=now + r.pop("ttl"))
+        preview = dict(r, argv=json.dumps(r["argv"]), warnings=json.dumps(r["warnings"]), status="pending",
+                       decided_by=None, decided_at=None, exit_code=None)
+        text = render.request_text(preview)
+        if len(text) > render.MAX_RENDERED:
+            raise HTTPError(400, "request too large to display in full; shorten the command or reason")
+        result = self.store.create_request(r, MAX_OPEN_PER_HOST)
+        if result == "limit":
+            raise HTTPError(429, f"at most {MAX_OPEN_PER_HOST} open requests per host")
+        if result != "created":
+            raise HTTPError(409, "duplicate request id")
+        try:
+            msg = self.bot.send(self.cfg.chat_id, text, render.request_buttons(preview))
+        except TelegramError as e:
+            self.store.transition(r["id"], ("pending",), "failed")
+            log("telegram_send_failed", kind="request", id=r["id"], status=e.status, error=e.description)
+            raise HTTPError(502, "could not reach Telegram; use sudo instead")
+        self.store.set_request_msg(r["id"], msg["message_id"])
+        if self.store.request(r["id"])["status"] != "pending":  # changed while we were sending
+            self.notify("req", r["id"])
+        log("request_created", id=r["id"], host=peer.name, user=r["user"], argv=r["argv"], cwd=r["cwd"],
+            reason=r["reason"], warnings=r["warnings"])
+        return 201, {"status": "pending", "expires_at": r["expires_at"]}
+
+    def own_request(self, peer: Peer, request_id: str):
+        row = self.store.request(request_id) if HEX32.match(request_id) else None
+        if not row or row["stable_id"] != peer.stable_id:
+            raise HTTPError(404, "no such request")
+        return row
+
+    def api_status(self, peer: Peer, request_id: str, wait: float) -> tuple[int, dict]:
+        self.own_request(peer, request_id)
+
+        def read():
+            row = self.store.request(request_id)
+            if row["status"] == "pending" and row["expires_at"] <= self.store.now():
+                if self.store.transition(request_id, ("pending",), "expired"):
+                    self.notify("req", request_id)
+                row = self.store.request(request_id)
+            return row
+
+        row = self.wait_for(read, lambda r: r["status"] != "pending", wait)
+        return 200, {"status": row["status"], "expires_at": row["expires_at"]}
+
+    def api_cancel(self, peer: Peer, request_id: str) -> tuple[int, dict]:
+        self.own_request(peer, request_id)
+        if self.store.transition(request_id, ("pending", "approved"), "cancelled", finished_at=self.store.now()):
+            log("request_cancelled", id=request_id, host=peer.name)
+            self.notify("req", request_id)
+        return 200, {"status": self.store.request(request_id)["status"]}
+
+    def api_started(self, peer: Peer, request_id: str) -> tuple[int, dict]:
+        row = self.own_request(peer, request_id)
+        now = self.store.now()
+        if row["status"] == "running":
+            return 200, {"status": "running"}
+        if row["status"] == "approved":
+            if now > max(row["expires_at"], (row["decided_at"] or 0) + START_GRACE):
+                if self.store.transition(request_id, ("approved",), "expired"):
+                    self.notify("req", request_id)
+                raise HTTPError(409, "approval expired before the command started")
+            if self.store.transition(request_id, ("approved",), "running", started_at=now):
+                log("request_started", id=request_id, host=peer.name)
+                self.notify("req", request_id)
+                return 200, {"status": "running"}
+        raise HTTPError(409, f"request is {self.store.request(request_id)['status']}")
+
+    def api_result(self, peer: Peer, request_id: str, body: dict) -> tuple[int, dict]:
+        self.own_request(peer, request_id)
+        code = body.get("exit_code")
+        if not isinstance(code, int) or isinstance(code, bool) or not -1000 < code < 1000:
+            raise HTTPError(400, "exit_code must be an integer")
+        if not self.store.transition(request_id, ("running",), "done", exit_code=code, finished_at=self.store.now()):
+            raise HTTPError(409, f"request is {self.store.request(request_id)['status']}")
+        log("request_finished", id=request_id, host=peer.name, exit_code=code)
+        self.notify("req", request_id)
+        return 200, {"status": "done"}
+
+    # ---- installer --------------------------------------------------------------
+
+    def client_bytes(self) -> bytes:
+        return (self.cfg.client_dir / "run").read_bytes()
+
+    def install_script(self) -> bytes:
+        template = (self.cfg.client_dir / "install.sh.in").read_text()
+        values = {
+            "@HUB_IP@": self.cfg.bind_ip,
+            "@HUB_PORT@": str(self.cfg.port),
+            "@HUB_STABLE_ID@": self.cfg.hub_stable_id,
+            "@RUN_SHA256@": hashlib.sha256(self.client_bytes()).hexdigest(),
+        }
+        for k, v in values.items():
+            if not re.fullmatch(r"[A-Za-z0-9.:_-]+", v):
+                raise HTTPError(500, "refusing to render installer with unexpected value")
+            template = template.replace(k, v)
+        return template.encode()
+
+    # ---- telegram poller ----------------------------------------------------------
+
+    def handle_update(self, upd: dict) -> None:
+        cq = upd.get("callback_query")
+        if cq:
+            self.handle_callback(cq)
+            return
+        msg = upd.get("message") or {}
+        sender = (msg.get("from") or {}).get("id")
+        chat = msg.get("chat") or {}
+        if sender != self.cfg.approver_id or chat.get("id") != self.cfg.chat_id or chat.get("type") != "private":
+            return
+        text = str(msg.get("text") or "").strip().split("@", 1)[0]
+        if text == "/pending":
+            lines = [
+                f"{r['status']}: {render.esc(r['host'])} · <code>"
+                f"{html.escape(render.command_line(json.loads(r['argv']))[:200], quote=False)}</code>"
+                for r in self.store.pending_requests()
+            ]
+            self.bot.send(self.cfg.chat_id, clip_lines(lines) or "Nothing pending.")
+        elif text == "/hosts":
+            lines = [f"{render.esc(h['name'])} · enrolled {time.strftime('%Y-%m-%d', time.localtime(h['enrolled_at']))}"
+                     for h in self.store.hosts()]
+            self.bot.send(self.cfg.chat_id, clip_lines(lines) or "No hosts enrolled.")
+        elif text == "/start":
+            self.bot.send(self.cfg.chat_id, "tailnod hub is running. Commands: /pending, /hosts")
+
+    def handle_callback(self, cq: dict) -> None:
+        cb_id = cq.get("id", "")
+        sender = (cq.get("from") or {}).get("id")
+        msg = cq.get("message") or {}
+        chat_info = msg.get("chat") or {}
+        chat = chat_info.get("id")
+        if sender != self.cfg.approver_id or chat != self.cfg.chat_id or chat_info.get("type") != "private":
+            self.bot.answer_callback(cb_id, "Not authorized", alert=True)
+            log("callback_unauthorized", sender=sender, chat=chat)
+            return
+        data = str(cq.get("data") or "")
+        kind, _, ident = data.partition(":")
+        if kind not in ("a", "r", "e", "x") or not HEX32.match(ident):
+            self.bot.answer_callback(cb_id, "Unknown action")
+            return
+        uname = (cq.get("from") or {}).get("username")
+        who = f"@{uname}" if uname else str(sender)
+        if kind in ("a", "r"):
+            row = self.store.request(ident)
+            if not row:
+                self.bot.answer_callback(cb_id, "Unknown request")
+                return
+            now = self.store.now()
+            if row["status"] == "pending" and row["expires_at"] <= now:
+                self.store.transition(ident, ("pending",), "expired")
+                answer = "Expired"
+            elif kind == "a" and self.store.transition(ident, ("pending",), "approved", decided_at=now, decided_by=f"approved by {who}"):
+                answer = "Approved"
+                log("request_approved", id=ident, host=row["host"], by=sender)
+            elif kind == "r" and self.store.transition(ident, ("pending",), "rejected", decided_at=now, decided_by=f"rejected by {who}"):
+                answer = "Rejected"
+                log("request_rejected", id=ident, host=row["host"], by=sender)
+            else:
+                answer = f"Already {self.store.request(ident)['status']}"
+            self.bot.answer_callback(cb_id, answer)
+            self.notify("req", ident)
+        else:
+            token = secrets.token_hex(32) if kind == "e" else None
+            result = self.store.decide_enrollment(ident, kind == "e", token, token_hash(token) if token else None)
+            answer = {"approved": "Enrolled", "rejected": "Rejected", "expired": "Expired", "missing": "Unknown enrollment",
+                      "failed": "Host already enrolled"}.get(result, f"Already {result}")
+            log("enroll_decided", id=ident, result=result, by=sender)
+            self.bot.answer_callback(cb_id, answer)
+            self.notify("enr", ident)
+
+    def poller(self) -> None:
+        offset_s = self.store.kv_get("tg_offset")
+        offset = int(offset_s) if offset_s else None
+        backoff = 1.0
+        while not self.stop.is_set():
+            try:
+                updates = self.bot.get_updates(offset)
+                backoff = 1.0
+            except TelegramError as e:
+                if e.conflict:
+                    log("telegram_conflict", error="another process is polling this bot token (HTTP 409)")
+                else:
+                    log("telegram_poll_failed", status=e.status, error=e.description)
+                delay = float(e.retry_after) if e.retry_after else backoff
+                backoff = min(backoff * 2, 60.0)
+                self.stop.wait(min(delay, 60.0))
+                continue
+            for upd in updates:
+                try:
+                    self.handle_update(upd)
+                except TelegramError as e:
+                    log("telegram_handle_failed", status=e.status, error=e.description)
+                except Exception as e:  # never let one bad update kill the poller
+                    log("update_failed", error=f"{type(e).__name__}: {e}")
+                offset = int(upd["update_id"]) + 1
+                self.store.kv_set("tg_offset", str(offset))
+
+    def sweeper(self, interval: float = 30.0) -> None:
+        while not self.stop.wait(interval):
+            try:
+                reqs, enrs = self.store.sweep()
+            except Exception as e:
+                log("sweep_failed", error=f"{type(e).__name__}: {e}")
+                continue
+            for rid in reqs:
+                log("request_swept", id=rid, status=self.store.request(rid)["status"])
+                self.notify("req", rid)
+            for eid in enrs:
+                self.notify("enr", eid)
+
+
+def clip_lines(lines: list[str], limit: int = render.MAX_RENDERED) -> str:
+    out, used = [], 0
+    for i, line in enumerate(lines):
+        if used + len(line) + 1 > limit:
+            out.append(f"… and {len(lines) - i} more")
+            break
+        out.append(line)
+        used += len(line) + 1
+    return "\n".join(out)
+
+
+def validate_request(body: dict) -> dict:
+    def s(key: str, limit: int, allow_empty: bool = False) -> str:
+        v = body.get(key)
+        if not isinstance(v, str) or len(v) > limit or (not v and not allow_empty):
+            raise HTTPError(400, f"{key} must be a string of at most {limit} characters")
+        return v
+
+    rid = s("id", 32)
+    if not HEX32.match(rid):
+        raise HTTPError(400, "id must be 32 lowercase hex characters")
+    argv = body.get("argv")
+    if (not isinstance(argv, list) or not 1 <= len(argv) <= 256
+            or not all(isinstance(a, str) and len(a) <= 4096 for a in argv) or not argv[0].startswith("/")):
+        raise HTTPError(400, "argv must be a non-empty list of strings starting with an absolute path")
+    warnings = body.get("warnings", [])
+    if not isinstance(warnings, list) or len(warnings) > 12 or not all(isinstance(w, str) and len(w) <= 300 for w in warnings):
+        raise HTTPError(400, "warnings must be a short list of strings")
+    ttl = body.get("ttl")
+    if not isinstance(ttl, int) or isinstance(ttl, bool) or not MIN_TTL <= ttl <= MAX_TTL:
+        raise HTTPError(400, f"ttl must be between {MIN_TTL} and {MAX_TTL} seconds")
+    stdin = body.get("stdin")
+    if stdin not in ("tty", "none", "piped"):
+        raise HTTPError(400, "stdin must be tty, none or piped")
+    real_path = s("real_path", 4096)
+    if not real_path.startswith("/"):
+        raise HTTPError(400, "real_path must be absolute")
+    return {
+        "id": rid,
+        "user": s("user", 64),
+        "cwd": s("cwd", 4096),
+        "argv": argv,
+        "real_path": real_path,
+        "reason": s("reason", 500, allow_empty=True),
+        "warnings": warnings,
+        "ttl": ttl,
+        "stdin": stdin,
+    }
+
+
+# ---- HTTP plumbing -----------------------------------------------------------------
+
+
+class BoundedServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, addr, handler, hub: Hub):
+        self.hub = hub
+        self.slots = threading.BoundedSemaphore(MAX_HANDLERS)
+        super().__init__(addr, handler)
+
+    def process_request(self, request, client_address):
+        if not self.slots.acquire(blocking=False):
+            try:
+                request.settimeout(1.0)
+                request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        super().process_request(request, client_address)
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.slots.release()
+
+
+class Handler(BaseHTTPRequestHandler):
+    server: BoundedServer
+    protocol_version = "HTTP/1.1"
+    timeout = 10  # socket timeout per read; long-polls wait in the hub, not on the socket
+    server_version = "tailnod-hub"
+    sys_version = ""
+
+    def log_message(self, fmt, *args):  # quiet; state changes are logged by the hub
+        pass
+
+    def _send(self, status: int, payload: Any, ctype: str = "application/json") -> None:
+        body = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+        self.wfile.write(body)
+
+    def _body(self) -> dict:
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            raise HTTPError(400, "bad Content-Length")
+        if length < 0 or length > MAX_BODY:
+            raise HTTPError(413, "bad request body length")
+        raw = self.rfile.read(length) if length else b"{}"
+        try:
+            body = json.loads(raw)
+        except json.JSONDecodeError:
+            raise HTTPError(400, "body must be JSON")
+        if not isinstance(body, dict):
+            raise HTTPError(400, "body must be a JSON object")
+        return body
+
+    def _dispatch(self, method: str) -> None:
+        hub = self.server.hub
+        try:
+            url = urlsplit(self.path)
+            parts = [p for p in url.path.split("/") if p]
+            qs = parse_qs(url.query)
+            try:
+                wait = max(0.0, min(float(qs.get("wait", ["0"])[0]), MAX_WAIT))
+            except ValueError:
+                wait = 0.0
+            peer = hub.peer_for(self.client_address[0])
+            body = self._body() if method == "POST" else {}
+            auth = self.headers.get("Authorization")
+
+            if method == "GET" and parts == ["install.sh"]:
+                return self._send(200, hub.install_script(), "text/x-shellscript; charset=utf-8")
+            if method == "GET" and parts == ["run"]:
+                return self._send(200, hub.client_bytes(), "text/x-python; charset=utf-8")
+            if parts[:1] != ["v1"]:
+                raise HTTPError(404, "not found")
+            rest = parts[1:]
+            if method == "POST" and rest == ["enroll"]:
+                return self._send(*hub.api_enroll(peer, body))
+            if method == "GET" and len(rest) == 2 and rest[0] == "enroll" and HEX32.match(rest[1]):
+                return self._send(*hub.api_enroll_status(peer, rest[1], wait))
+
+            host = hub.authenticate(peer, auth)
+            if method == "GET" and rest == ["ping"]:
+                return self._send(200, {"ok": True, "host": host["name"]})
+            if method == "POST" and rest == ["requests"]:
+                return self._send(*hub.api_create(peer, host, body))
+            if len(rest) >= 2 and rest[0] == "requests":
+                rid = rest[1]
+                if method == "GET" and len(rest) == 2:
+                    return self._send(*hub.api_status(peer, rid, wait))
+                if method == "POST" and len(rest) == 3:
+                    if rest[2] == "cancel":
+                        return self._send(*hub.api_cancel(peer, rid))
+                    if rest[2] == "started":
+                        return self._send(*hub.api_started(peer, rid))
+                    if rest[2] == "result":
+                        return self._send(*hub.api_result(peer, rid, body))
+            raise HTTPError(404, "not found")
+        except HTTPError as e:
+            if e.status >= 401:
+                log("http_refused", status=e.status, error=e.message, peer=self.client_address[0], path=self.path[:100])
+            self._send(e.status, {"error": e.message})
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as e:
+            log("http_error", error=f"{type(e).__name__}: {e}", path=self.path[:100])
+            try:
+                self._send(500, {"error": "internal error"})
+            except OSError:
+                pass
+
+    def do_GET(self):
+        self._dispatch("GET")
+
+    def do_POST(self):
+        self._dispatch("POST")
+
+
+def serve(hub: Hub) -> None:
+    server = BoundedServer((hub.cfg.bind_ip, hub.cfg.port), Handler, hub)
+    threads = [
+        threading.Thread(target=hub.poller, name="poller", daemon=True),
+        threading.Thread(target=hub.sweeper, name="sweeper", daemon=True),
+        threading.Thread(target=hub.edit_worker, name="edits", daemon=True),
+    ]
+    for t in threads:
+        t.start()
+    log("hub_started", bind=f"{hub.cfg.bind_ip}:{hub.cfg.port}", tailnet=hub.cfg.tailnet_suffix)
+    try:
+        server.serve_forever(poll_interval=0.5)
+    finally:
+        hub.stop.set()
+        hub.notify()
+        server.server_close()
+        log("hub_stopped")
