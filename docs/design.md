@@ -366,3 +366,4 @@ Antigravity CLI in read-only mode.
 | 4 | Fixes | Fixed: transaction lock leak on a failed `BEGIN`. Added: notice when piped stdin is dropped. |
 | 5 | Final diff | Ship. |
 | 6 | Deployment and whole session | Fixed: hub impersonation through an unprivileged port (moved to 743), user proxy or `~/.curlrc` redirecting the installer download, slow-request slot exhaustion (total read deadline, per-peer cap, authentication before reading bodies), "approved; running" printed before the hub confirmed the start, a signal race at the start, exit codes for revocation and bad local config, warnings for paths created after approval, wrappers missing from the shell list. |
+| 7 | Fixes for round 6 | Confirmed all targeted findings fixed. Fixed: empty-body POSTs rejected, warnings on non-path arguments containing `/`, a traceback when the read deadline closed a connection, the install one-liner exiting 0 on failure, HEAD bodies, `nod ""` skipping sudo. |
