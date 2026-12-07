@@ -1,3 +1,3 @@
 """tailnod: Telegram-approved, per-command root for a tailnet."""
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"

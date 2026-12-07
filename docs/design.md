@@ -1,6 +1,6 @@
 # tailnod design
 
-Status: v3.2, revised after review rounds 1–7 (Gemini 4 Neon); implemented and released as tailnod 0.1.0. The client command is `nod`.
+Status: v3.2, revised after review rounds 1–8 (Gemini 4 Neon); implemented and released (0.1.1). The client command is `nod`.
 
 ## Goal
 
@@ -28,7 +28,7 @@ except through tailnod.
 | --- | --- | --- |
 | T1 | An agent runs root commands the human did not intend | Every command needs a Telegram approval showing the exact command, the verified host, the user and the working directory. Approvals are single-use and short-lived. The root helper executes only the argv it sent, in its own process. |
 | T2 | An agent abuses the hub API directly (forges results, squats slots, cancels real requests) | Hub API calls must come from the right node (`whois` StableID) **and** carry that host's bearer token. The token is issued at enrollment and readable only by root. |
-| T3 | An agent tricks the root helper into accepting a fake approval (proxy variables, Python env injection, spoofed DNS or route) | The helper runs as `python3 -I` with a fresh environment and no proxy handler. It talks only to the pinned hub Tailscale IP, after checking with the local tailscaled that this IP belongs to the pinned hub StableID. |
+| T3 | An agent tricks the root helper into accepting a fake approval (proxy variables, Python env injection, spoofed DNS or route) | The helper runs as `python3 -I` with a fresh environment and no proxy handler. It talks only to the pinned hub Tailscale IP, after checking with the local tailscaled, before every call, that this IP belongs to the pinned hub StableID. |
 | T4 | Approving the wrong thing by accident or through deception | Commands are rendered with `shlex.join`. Control, bidi and non-printable characters are made visible. Oversized requests are rejected rather than truncated. Warnings cover hidden inputs (see below). Messages update after a decision, so stale buttons do nothing. |
 | T5 | Other tailnet devices (phones, shared-in nodes) | Every endpoint requires a peer in the hub's own tailnet (exact `<host>.<suffix>` match). Shared-in devices are refused. Requests need enrollment, which needs an explicit approval in Telegram. Only the configured Telegram user, in its private chat, can decide anything. |
 | T6 | Internet or LAN attackers | The hub binds only its Tailscale IPv4 address and has no public endpoint. Telegram is reached outbound over TLS. |
@@ -146,9 +146,13 @@ command allowlists or policy languages, replacing `sudo`.
   Removing the node from the tailnet also cuts it off.
 - **Pinning the hub.** `/etc/tailnod/client.json` stores the hub's IPv4
   address, port and StableID. The hub embeds these values in `install.sh`, and
-  the installer checks them with `tailscale whois` before writing the file. Before each session, the client runs local
-  `tailscale whois <hub-ip>` and refuses to proceed unless the result is the
-  pinned StableID. If tailscaled is down, the client refuses.
+  the installer checks them with `tailscale whois` before writing the file. Before **every** call to the hub, the client runs local
+  `tailscale whois <hub-ip>` and sends nothing unless the result is the pinned
+  StableID. If Tailscale went away mid-wait, the pinned 100.x address could
+  route elsewhere, and the host token must not follow it. A failed check
+  before the request is created exits 69; during the wait the client retries
+  (tailscaled may be restarting) and exits 69 once the request has expired;
+  before `/started` it exits 69 and nothing runs.
 
 ## Request lifecycle
 
@@ -367,3 +371,4 @@ Antigravity CLI in read-only mode.
 | 5 | Final diff | Ship. |
 | 6 | Deployment and whole session | Fixed: hub impersonation through an unprivileged port (moved to 743), user proxy or `~/.curlrc` redirecting the installer download, slow-request slot exhaustion (total read deadline, per-peer cap, authentication before reading bodies), "approved; running" printed before the hub confirmed the start, a signal race at the start, exit codes for revocation and bad local config, warnings for paths created after approval, wrappers missing from the shell list. |
 | 7 | Fixes for round 6 | Confirmed all targeted findings fixed. Fixed: empty-body POSTs rejected, warnings on non-path arguments containing `/`, a traceback when the read deadline closed a connection, the install one-liner exiting 0 on failure, HEAD bodies, `nod ""` skipping sudo. |
+| 8 | README security section | Fixed: the client verified the hub once per run, not before every call (a mid-wait route change could carry the host token elsewhere). README corrected: token-free endpoints, port 743 bindable with `CAP_NET_BIND_SERVICE`, hub compromise controls later installs and upgrades, pseudo-terminal input, Telegram visibility, enrollment prompts, the TLS trade-off. |

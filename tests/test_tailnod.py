@@ -323,9 +323,10 @@ class HubTest(unittest.TestCase):
         sha = hashlib.sha256((ROOT / "client" / "run").read_bytes()).hexdigest()
         self.assertIn(f"RUN_SHA256='{sha}'", script)
 
-    def run_client(self, token, args, decide, said=None):
+    def run_client(self, token, args, decide, said=None, verify=None):
         """Run client.main() against this hub, tapping `decide` once the request appears."""
         said = [] if said is None else said
+        verify = verify or (lambda cfg: None)
         cfg_dir = Path(self.tmp.name) / "etc"
         cfg_dir.mkdir(exist_ok=True)
         (cfg_dir / "client.json").write_text(json.dumps({"hub_ip": "127.0.0.1", "hub_port": self.port, "hub_stable_id": "nodeHUB"}))
@@ -343,7 +344,7 @@ class HubTest(unittest.TestCase):
         t = threading.Thread(target=approver)
         t.start()
         with mock.patch.multiple(client, CONFIG_PATH=str(cfg_dir / "client.json"), TOKEN_PATH=str(cfg_dir / "token"),
-                                 verify_hub=lambda cfg: None, say=said.append), \
+                                 verify_hub=verify, say=said.append), \
              mock.patch.object(client.os, "geteuid", lambda: 0), \
              mock.patch.dict(os.environ, {"SUDO_USER": "alice"}):
             try:
@@ -352,6 +353,49 @@ class HubTest(unittest.TestCase):
                 code = ("abort", e.code, str(e))
         t.join()
         return code
+
+    @staticmethod
+    def flaky_verify(fail_on):
+        """A verify_hub stand-in that fails on the given 1-based call numbers."""
+        calls = []
+
+        def verify(cfg):
+            calls.append(cfg["hub_stable_id"])
+            if fail_on(len(calls)):
+                raise client.Abort(client.UNVERIFIED, client.EX_UNAVAILABLE)
+        verify.calls = calls
+        return verify
+
+    def test_hub_unverified_sends_nothing(self):
+        with mock.patch.object(client, "verify_hub", self.flaky_verify(lambda n: True)), \
+             mock.patch.object(client.http.client, "HTTPConnection") as conn:
+            with self.assertRaises(client.HubUnverified):
+                client.Hub("127.0.0.1", self.port, "t" * 64, "nodeHUB").call("GET", "/v1/ping")
+        conn.assert_not_called()
+
+    def test_client_unverified_before_create(self):
+        token = self.enroll()
+        verify = self.flaky_verify(lambda n: True)
+        code = self.run_client(token, ["id"], "a", verify=verify)
+        self.assertEqual(code[:2], ("abort", client.EX_UNAVAILABLE))
+        self.assertEqual(self.store._all("SELECT * FROM requests"), [])
+
+    def test_client_reverifies_before_start(self):
+        # Verified for create and the wait poll, then Tailscale "goes away": /started is never sent.
+        token = self.enroll()
+        verify = self.flaky_verify(lambda n: n > 2)
+        code = self.run_client(token, ["sh", "-c", "exit 7"], "a", verify=verify)
+        self.assertEqual(code[:2], ("abort", client.EX_UNAVAILABLE))
+        self.assertIn("nothing ran", code[2])
+        self.assertEqual(self.store._all("SELECT status FROM requests")[0]["status"], "approved")
+        self.assertEqual(set(verify.calls), {"nodeHUB"})
+
+    def test_client_unverified_mid_wait_recovers(self):
+        token = self.enroll()
+        self.clock[0] = time.time()  # the client compares expires_at with the real clock
+        verify = self.flaky_verify(lambda n: n in (2, 3))
+        self.assertEqual(self.run_client(token, ["sh", "-c", "exit 7"], "a", verify=verify), 7)
+        self.assertGreaterEqual(len(verify.calls), 5)  # create, 2 failed polls, poll, started (+ result)
 
     def test_client_end_to_end(self):
         token = self.enroll()

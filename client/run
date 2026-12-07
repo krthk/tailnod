@@ -25,7 +25,7 @@ import sys
 import time
 
 # Keep in step with tailnod/__init__.py (a test checks this).
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 CONFIG_PATH = "/etc/tailnod/client.json"
 TOKEN_PATH = "/etc/tailnod/token"
 SECURE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -129,6 +129,10 @@ class Abort(Exception):
 
 class Interrupted(Exception):
     pass
+
+
+class HubUnverified(Exception):
+    """The local tailscaled could not confirm the pinned hub, so nothing was sent."""
 
 
 def say(msg: str) -> None:
@@ -287,10 +291,17 @@ def clean_env() -> dict[str, str]:
 
 
 class Hub:
-    def __init__(self, ip: str, port: int, token: str):
-        self.ip, self.port, self.token = ip, port, token
+    def __init__(self, ip: str, port: int, token: str, stable_id: str | None = None):
+        self.ip, self.port, self.token, self.stable_id = ip, port, token, stable_id
 
     def call(self, method: str, path: str, body: dict | None = None, timeout: float = 10.0) -> tuple[int, dict]:
+        # Every call, not just the first: if Tailscale goes away mid-wait, the
+        # pinned 100.x address could route elsewhere, and the token must not follow.
+        if self.stable_id is not None:
+            try:
+                verify_hub({"hub_ip": self.ip, "hub_stable_id": self.stable_id})
+            except Abort:
+                raise HubUnverified() from None
         # http.client never consults proxy environment variables.
         conn = http.client.HTTPConnection(self.ip, self.port, timeout=timeout)
         try:
@@ -328,6 +339,9 @@ def load_config() -> tuple[dict, str]:
     return cfg, token
 
 
+UNVERIFIED = "cannot verify the hub through Tailscale (is Tailscale up?)"
+
+
 def verify_hub(cfg: dict) -> None:
     """Refuse unless the local tailscaled says the pinned IP belongs to the pinned hub node."""
     ts = resolve("tailscale", "/")
@@ -343,7 +357,7 @@ def verify_hub(cfg: dict) -> None:
     except (subprocess.TimeoutExpired, json.JSONDecodeError, OSError, AttributeError):
         stable_id = None
     if not stable_id or stable_id != cfg["hub_stable_id"]:
-        raise Abort("cannot verify the hub through Tailscale (is Tailscale up?); use sudo instead", EX_UNAVAILABLE)
+        raise Abort(UNVERIFIED, EX_UNAVAILABLE)
 
 
 # ---- main flow ---------------------------------------------------------------------------------
@@ -352,8 +366,11 @@ def verify_hub(cfg: dict) -> None:
 def wait_for_decision(hub: Hub, rid: str, expires_at: int) -> str:
     backoff = 1.0
     while True:
+        unverified = False
         try:
             status, body = hub.call("GET", f"/v1/requests/{rid}?wait={WAIT}", timeout=WAIT + 10)
+        except HubUnverified:
+            status, body, unverified = 0, {}, True  # nothing sent; retry (tailscaled may be restarting)
         except (OSError, http.client.HTTPException):
             status, body = 0, {}
         if status == 200:
@@ -366,6 +383,8 @@ def wait_for_decision(hub: Hub, rid: str, expires_at: int) -> str:
             raise Abort(f"hub refused the status check ({status}): {body.get('error', '')}", code)
         # Network error or 5xx: back off, but give up once the request must have expired.
         if time.time() > expires_at + 30:
+            if unverified:
+                raise Abort(f"{UNVERIFIED}; the request has expired; nothing ran", EX_UNAVAILABLE)
             raise Abort("lost contact with the hub; the request has expired", EX_TEMPFAIL)
         time.sleep(backoff)
         backoff = min(backoff * 2, 10.0)
@@ -374,7 +393,7 @@ def wait_for_decision(hub: Hub, rid: str, expires_at: int) -> str:
 def cancel(hub: Hub, rid: str) -> None:
     try:
         hub.call("POST", f"/v1/requests/{rid}/cancel", {}, timeout=5)
-    except (OSError, http.client.HTTPException):
+    except (HubUnverified, OSError, http.client.HTTPException):
         pass
 
 
@@ -384,7 +403,7 @@ def report_result(hub: Hub, rid: str, code: int) -> None:
             status, _ = hub.call("POST", f"/v1/requests/{rid}/result", {"exit_code": code})
             if status in (200, 409):
                 return
-        except (OSError, http.client.HTTPException):
+        except (HubUnverified, OSError, http.client.HTTPException):
             pass
         time.sleep(1)
 
@@ -400,16 +419,19 @@ def run_approved(hub: Hub, rid: str, argv: list[str], real_path: str, stdin_mode
     # command that never starts: hold signals until we know which side we are on.
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, hold)
-    status, body = 0, {}
+    status, body, unverified = 0, {}, False
     for attempt in range(3):  # /started is idempotent for this host
         if caught:
             break
         try:
             status, body = hub.call("POST", f"/v1/requests/{rid}/started", {})
+            unverified = False
             if status < 500:
                 break
+        except HubUnverified:
+            unverified = True
         except (OSError, http.client.HTTPException):
-            pass
+            unverified = False
         time.sleep(1 + attempt)
     if status != 200 or caught:
         for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
@@ -419,6 +441,8 @@ def run_approved(hub: Hub, rid: str, argv: list[str], real_path: str, stdin_mode
             cancel(hub, rid)
             say("cancelled; nothing ran")
             return EX_CANCELLED
+        if unverified:
+            raise Abort(f"{UNVERIFIED}; nothing ran", EX_UNAVAILABLE)
         raise Abort(f"hub did not confirm the start; nothing ran: {body.get('error', status or 'unreachable')}", EX_TEMPFAIL)
     if caught:
         report_result(hub, rid, EX_CANCELLED)
@@ -490,8 +514,7 @@ def main(args: list[str]) -> int:
         if stat.S_ISFIFO(mode) or stat.S_ISREG(mode):
             say("note: piped input is NOT passed to the command (it gets /dev/null); use --stdin to pass it")
     cfg, token = load_config()
-    verify_hub(cfg)
-    hub = Hub(str(cfg["hub_ip"]), int(cfg["hub_port"]), token)
+    hub = Hub(str(cfg["hub_ip"]), int(cfg["hub_port"]), token, str(cfg["hub_stable_id"]))
     rid = secrets.token_hex(16)
     body = {
         "id": rid, "user": user, "cwd": cwd, "argv": argv, "real_path": real_path, "reason": reason,
@@ -507,6 +530,8 @@ def main(args: list[str]) -> int:
     try:
         try:
             status, resp = hub.call("POST", "/v1/requests", body)
+        except HubUnverified:
+            raise Abort(f"{UNVERIFIED}; use sudo instead", EX_UNAVAILABLE)
         except (OSError, http.client.HTTPException):
             raise Abort("hub unreachable; use sudo instead", EX_UNAVAILABLE)
         if status != 201:
