@@ -15,6 +15,7 @@ main() {
   umask 022
 
   local HUB_IP='@HUB_IP@' HUB_PORT='@HUB_PORT@' HUB_STABLE_ID='@HUB_STABLE_ID@' RUN_SHA256='@RUN_SHA256@'
+  local CLIENT_VERSION='@CLIENT_VERSION@'
   local LIBEXEC=/usr/local/libexec/tailnod ETC=/etc/tailnod
   local WRAPPER=/usr/local/bin/nod SUDOERS=/etc/sudoers.d/tailnod
   local HUB_URL="http://${HUB_IP}:${HUB_PORT}"
@@ -99,7 +100,10 @@ main() {
   if [[ -s "$ETC/token" ]]; then
     ( umask 077; printf 'Authorization: Bearer %s\n' "$(cat "$ETC/token")" > "$tmp/auth" )
     local code
-    code="$(curl -q --noproxy '*' -sS -o /dev/null -w '%{http_code}' --max-time 15 -H @"$tmp/auth" "$HUB_URL/v1/ping" 2>/dev/null)" || code=000
+    # The ping reports the client version just installed, so the hub stops listing
+    # this host as outdated without waiting for its next nod request.
+    code="$(curl -q --noproxy '*' -sS -o /dev/null -w '%{http_code}' --max-time 15 -H @"$tmp/auth" \
+      -H "X-Tailnod-Client: $CLIENT_VERSION" "$HUB_URL/v1/ping" 2>/dev/null)" || code=000
     case "$code" in
       200) say "this host is enrolled. Try: nod id"; return 0 ;;
       401) say "the hub no longer accepts this host's token; enrolling again"; rm -f "$ETC/token" ;;
@@ -132,6 +136,9 @@ main() {
         [[ "$token" =~ ^[0-9a-f]{64}$ ]] || fail "enrollment approved but no token was received; revoke on the hub and retry"
         ( umask 077; printf '%s\n' "$token" > "$tmp/token" )
         install -o root -g root -m 0600 "$tmp/token" "$ETC/token"
+        ( umask 077; printf 'Authorization: Bearer %s\n' "$token" > "$tmp/auth" )
+        curl -q --noproxy '*' -sS -o /dev/null --max-time 15 -H @"$tmp/auth" \
+          -H "X-Tailnod-Client: $CLIENT_VERSION" "$HUB_URL/v1/ping" 2>/dev/null || true
         say "enrolled. Try: nod id"
         return 0 ;;
       *) fail "enrollment $status" ;;

@@ -1,6 +1,6 @@
 # tailnod design
 
-Status: v3.2, revised after review rounds 1–10 (Gemini 4 Neon); implemented and released (0.2.0). The client command is `nod`.
+Status: v3.2, revised after review rounds 1–11 (Gemini 4 Neon); implemented and released (0.2.1). The client command is `nod`.
 
 ## Goal
 
@@ -355,8 +355,8 @@ All endpoints require a peer whose `whois` result is in the hub's tailnet.
 | `GET /install.sh`, `GET /run` | tailnet peer | Installer and client |
 | `POST /v1/enroll` | tailnet peer, not enrolled | `{enroll_id}` → 202. 409 if already enrolled or one is pending; 429 during the cooldown |
 | `GET /v1/enroll/<enroll_id>?wait=25` | same StableID | Status; the token is returned once on approval |
-| `GET /v1/ping` | host token | Health and token check |
-| `POST /v1/requests` | host token | Create a request |
+| `GET /v1/ping` | host token | Health and token check; returns `latest_client` and `min_client` |
+| `POST /v1/requests` | host token | Create a request; 201 includes `latest_client`. 426 (with `min_client`) if the client is below `MIN_CLIENT_VERSION` |
 | `GET /v1/requests/<id>?wait=25` | host token, owner | Status (long-poll) |
 | `POST /v1/requests/<id>/cancel` | host token, owner | Cancel while `pending` or `approved` |
 | `POST /v1/requests/<id>/started` | host token, owner | `approved → running` (idempotent) |
@@ -364,6 +364,28 @@ All endpoints require a peer whose `whois` result is in the hub's tailnet.
 
 Request IDs are 128-bit random values created by the client. A duplicate gets
 409, and any other host gets 404.
+
+**Client versions (0.2.1).** Every client call carries `X-Tailnod-Client:
+X.Y.Z`, and the installer sends it on its post-install ping. On authenticated
+calls the hub stores it per host (strict ASCII `X.Y.Z`; a missing or malformed
+header never overwrites a known value; at most one write per 5 minutes unless
+it changed). It is informational and adds no trust in either direction: only
+root on a client can send it, and only about its own host.
+- **Floor.** `MIN_CLIENT_VERSION` (normally `None`) is checked against the live
+  header on `POST /v1/requests` only. A missing header counts as below it.
+  Status, `/started`, `/result`, `/cancel`, `/v1/ping`, enrollment and the
+  installer are never blocked, so in-flight requests finish and the upgrade
+  path always works. The client maps 426 to exit 78.
+- **Notices.** The client prints a one-line note when the hub's
+  `latest_client` (validated as `X.Y.Z`) is newer. It never prints an install
+  command: agents relay `nod`'s output, and the admin should not learn to paste
+  root commands an agent handed them. The hub sends a Telegram list of outdated
+  hosts once the set gains a host, but not until 24 h after the hub itself was
+  upgraded, then at most weekly; upgrading hosts one by one sends nothing.
+- **No self-update.** Installing code as root on a client stays a human
+  action. A hub that could push updates would turn hub compromise into root on
+  every client. Signed, one-tap fleet updates (key off the hub) are a possible
+  later phase.
 
 ## Relationship to agent-jit and jit-sudo
 
@@ -389,3 +411,4 @@ Antigravity CLI in read-only mode.
 | 8 | README security section | Fixed: the client verified the hub once per run, not before every call (a mid-wait route change could carry the host token elsewhere). README corrected: token-free endpoints, port 743 bindable with `CAP_NET_BIND_SERVICE`, hub compromise controls later installs and upgrades, pseudo-terminal input, Telegram visibility, enrollment prompts, the TLS trade-off. |
 | 9 | Interface binding (design collaboration) | Designed with the reviewer: `SO_BINDTODEVICE` on the Tailscale interface, found by `SIOCGIFCONF` because `if_nameindex()` needs `AF_NETLINK`, which the unit forbids (confirmed under the unit's restriction); interface index recorded before binding; watchdog with restart on a recreated interface. Tested locally: wrong-interface connections are refused before reaching the server; local connections to the Tailscale address still arrive (the reviewer expected otherwise). Also: `/started` retries for ~15 s to ride out a hub restart, retry state reset per attempt, no sleep after the last attempt, a one-time note while Tailscale is unverifiable. Implementation review: ship; it confirmed the local-delivery reasoning (`rt_iif` of the local route) and the struct layouts. Folded in: no stale-binding report after an intentional stop, Ctrl-C stays responsive during `/started` retries, a clear error on kernels older than 5.7, more tests. |
 | 10 | Hardening suggestions | Adopted: a terminal reaches the command only with `--tty`, and the hub adds the terminal warning itself (closes the silent pseudo-terminal bypass). Deferred to a later release: TLS with a hub key pinned on clients and in the install command; the TLS handshake must run in handler threads under the read deadline, not in the accept loop. |
+| 11 | Client updates (design critique before building) | Phase 1 only: versions reported and shown, Telegram list of outdated hosts, a minimum-version floor. Adopted from the critique: no install command in `nod`'s output (agents relay it), a notice on every run instead of a once-a-day state file, the installer reports its version, nudges only when the outdated set grows and after a 24 h grace, strict ASCII version parsing, newer clients accepted, a test keeping the floor at or below the release, throttled writes. |

@@ -77,6 +77,18 @@ proxy setting or `~/.curlrc` can swap the script on its way in.
 - Retry enrollment: end the command with `| bash -s -- --enroll'`.
 - Upgrade: run the same install command again. After upgrading the hub, upgrade
   each client, including the hub machine's own.
+
+**Keeping clients current.** Clients never update themselves: an update runs as
+root, and a hub that could push one would control every machine. Instead:
+- `nod` prints a one-line note while a newer client is on the hub, and the
+  hub's `/hosts` lists each host's client version (installs report theirs
+  immediately).
+- 24 hours after a hub upgrade, Telegram lists any host still on an older
+  client, then reminds you at most weekly.
+- A release that fixes a client-side security problem can set a minimum client
+  version. Older clients then cannot create requests (exit 78, "rerun the
+  installer") until you upgrade them. Requests already in flight, upgrades and
+  enrollment keep working.
 - Uninstall: end the command with `| bash -s -- --uninstall'`, then
   `sudo tailnod-hub revoke <host>` on the hub.
 
@@ -121,7 +133,7 @@ The approval message warns you about:
 Hub administration:
 
 ```bash
-sudo tailnod-hub hosts            # enrolled hosts
+sudo tailnod-hub hosts            # enrolled hosts and their client versions
 sudo tailnod-hub revoke HOST      # cut a host off
 sudo tailnod-hub pending          # open requests
 sudo tailnod-hub prune --days 180
@@ -259,6 +271,13 @@ shellcheck -s bash client/install.sh.in install-hub.sh
 Python standard library only. The version lives in `tailnod/__init__.py` and
 `client/run` (a test keeps them equal); `tailnod-hub --version` and
 `nod --version` print it. Changes are listed in [CHANGELOG.md](CHANGELOG.md).
+
+`MIN_CLIENT_VERSION` in `tailnod/hub.py` stays `None` unless a release fixes a
+client-side security problem; then set it to that release, so older clients
+must be upgraded before they can create requests. A test keeps it at or below
+the release version. The `/v1` API only grows: new fields are optional, the
+hub accepts any client at or above the floor, and clients newer than the hub
+are accepted (so rolling the hub back is safe).
 
 ## License
 

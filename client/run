@@ -26,7 +26,8 @@ import sys
 import time
 
 # Keep in step with tailnod/__init__.py (a test checks this).
-VERSION = "0.2.0"
+VERSION = "0.2.1"
+VERSION_RE = re.compile(r"[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}")  # ASCII digits only
 CONFIG_PATH = "/etc/tailnod/client.json"
 TOKEN_PATH = "/etc/tailnod/token"
 SECURE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -104,7 +105,8 @@ Exit status:
   {EX_UNAVAILABLE}     hub unreachable or unverifiable, or Telegram down; nothing ran
   {EX_TEMPFAIL}     no decision before the TTL, or too many open requests; nothing ran
   {EX_NOPERM}     REJECTED by the approver; nothing ran. Do not retry it.
-  {EX_CONFIG}     host not enrolled or revoked, bad local config, or not run via nod
+  {EX_CONFIG}     host not enrolled or revoked, bad local config, not run via nod, or
+         this client is older than the hub's minimum (rerun the installer)
   {EX_CANCELLED}    interrupted while waiting; the request was withdrawn
 
 For agents and scripts:
@@ -117,6 +119,8 @@ For agents and scripts:
   - On {EX_NOPERM}, stop and report; never resubmit the same command. On {EX_TEMPFAIL}, ask
     the user before trying again. On {EX_UNAVAILABLE} or {EX_CONFIG}, report the problem.
   - At most 3 requests per host may wait at once.
+  - If nod notes that a newer client is available, tell the user. Upgrading
+    needs real sudo; you cannot do it, and should not compose the command.
   - Prefer non-interactive commands and flags (-y, --no-pager). Do not use
     --tty: it is for a human at the terminal, and the approver is told so.
 
@@ -127,6 +131,10 @@ Examples:
   cat new.conf | nod --stdin -r "install reviewed config" tee /etc/foo.conf
   nod --tty -r "edit sudoers by hand (I am at the terminal)" visudo
 """
+
+
+def version_tuple(v: str) -> tuple[int, ...]:
+    return tuple(int(x) for x in v.split("."))
 
 
 class Abort(Exception):
@@ -337,7 +345,8 @@ class Hub:
         conn = http.client.HTTPConnection(self.ip, self.port, timeout=timeout)
         try:
             data = json.dumps(body).encode() if body is not None else None
-            headers = {"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"}
+            headers = {"Authorization": f"Bearer {self.token}", "Content-Type": "application/json",
+                       "X-Tailnod-Client": VERSION}
             conn.request(method, path, body=data, headers=headers)
             resp = conn.getresponse()
             raw = resp.read(65536)
@@ -570,12 +579,21 @@ def main(args: list[str]) -> int:
             raise Abort(f"{UNVERIFIED}; use sudo instead", EX_UNAVAILABLE)
         except (OSError, http.client.HTTPException):
             raise Abort("hub unreachable; use sudo instead", EX_UNAVAILABLE)
+        if status == 426:
+            floor = resp.get("min_client")
+            floor = floor if isinstance(floor, str) and VERSION_RE.fullmatch(floor) else "newer"
+            raise Abort(f"this client ({VERSION}) is older than the hub's minimum ({floor}); no request was made. "
+                        "Rerun the tailnod installer on this host (it needs real sudo).", EX_CONFIG)
         if status != 201:
             code = {400: EX_USAGE, 401: EX_CONFIG, 429: EX_TEMPFAIL}.get(status, EX_UNAVAILABLE)
             raise Abort(f"hub refused the request ({status}): {resp.get('error', '')}", code)
         created = True
         expires_at = int(resp.get("expires_at") or time.time() + ttl)
         say(f"waiting for approval in Telegram (expires {time.strftime('%H:%M', time.localtime(expires_at))})")
+        latest = resp.get("latest_client")
+        if isinstance(latest, str) and VERSION_RE.fullmatch(latest) and version_tuple(latest) > version_tuple(VERSION):
+            # Only a validated X.Y.Z from the hub is printed, and no command to paste.
+            say(f"note: tailnod client {latest} is available (this is {VERSION}); rerun the tailnod installer on this host")
         decision = wait_for_decision(hub, rid, expires_at)
         if decision == "rejected":
             raise Abort("request rejected by the approver; nothing ran (do not retry)", EX_NOPERM)

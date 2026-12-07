@@ -39,12 +39,34 @@ MAX_TTL = 3600
 MIN_TTL = 30
 MAX_HANDLERS = 32
 MAX_HANDLERS_PER_PEER = 8
+# Raise only in a release that fixes a client-side security problem: from then on,
+# older clients cannot create requests until the installer is rerun on them
+# (in-flight requests, upgrades and enrollment keep working). A test keeps it
+# at or below __version__.
+MIN_CLIENT_VERSION: str | None = None
+VERSION_RE = re.compile(r"[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}")  # ASCII digits only
+UPDATE_NUDGE_GRACE = 24 * 3600  # after the hub is upgraded, time to upgrade clients before a reminder
+UPDATE_NUDGE_REPEAT = 7 * 24 * 3600
+UNKNOWN_CLIENT = "0.2.0 or older"  # clients before 0.2.1 do not report a version
 TTY_WARNING = ("a terminal is attached (--tty): whoever controls it can type input you cannot see; "
                "approve only if you are at that terminal")
 DEVICE_WATCH_INTERVAL = 10.0  # seconds between checks that the bound interface is still the same
 SIOCGIFCONF = 0x8912
 IFNAMSIZ = 16
 IFREQ_SIZE = 40 if struct.calcsize("P") == 8 else 32  # sizeof(struct ifreq) on Linux
+
+
+def parse_version(value: Any) -> tuple[int, int, int] | None:
+    if isinstance(value, str) and VERSION_RE.fullmatch(value):
+        major, minor, patch = (int(x) for x in value.split("."))
+        return major, minor, patch
+    return None
+
+
+def client_outdated(reported: str | None, latest: str = __version__) -> bool:
+    """Older than latest; an unknown version counts as old, a newer one never does."""
+    have = parse_version(reported)
+    return have is None or have < (parse_version(latest) or (0, 0, 0))
 
 
 def log(event: str, **fields: Any) -> None:
@@ -56,9 +78,10 @@ def token_hash(token: str) -> str:
 
 
 class HTTPError(Exception):
-    def __init__(self, status: int, message: str):
+    def __init__(self, status: int, message: str, **extra: Any):
         self.status = status
         self.message = message
+        self.extra = extra
 
 
 @dataclass
@@ -205,7 +228,13 @@ class Hub:
 
     # ---- API: requests ----------------------------------------------------------
 
-    def api_create(self, peer: Peer, host, body: dict) -> tuple[int, dict]:
+    def api_create(self, peer: Peer, host, body: dict, client_version: str | None = None) -> tuple[int, dict]:
+        floor = parse_version(MIN_CLIENT_VERSION)
+        have = parse_version(client_version)
+        if floor and (have is None or have < floor):
+            raise HTTPError(426, f"this tailnod client ({client_version if have else UNKNOWN_CLIENT}) is older than "
+                            f"the minimum {MIN_CLIENT_VERSION}; rerun the tailnod installer on this host",
+                            min_client=MIN_CLIENT_VERSION, latest_client=__version__)
         r = validate_request(body)
         now = self.store.now()
         r.update(stable_id=peer.stable_id, host=peer.short_name, created_at=now, expires_at=now + r.pop("ttl"))
@@ -230,7 +259,7 @@ class Hub:
             self.notify("req", r["id"])
         log("request_created", id=r["id"], host=peer.name, user=r["user"], argv=r["argv"], cwd=r["cwd"],
             reason=r["reason"], warnings=r["warnings"])
-        return 201, {"status": "pending", "expires_at": r["expires_at"]}
+        return 201, {"status": "pending", "expires_at": r["expires_at"], "latest_client": __version__}
 
     def own_request(self, peer: Peer, request_id: str):
         row = self.store.request(request_id) if HEX32.match(request_id) else None
@@ -298,6 +327,7 @@ class Hub:
             "@HUB_PORT@": str(self.cfg.port),
             "@HUB_STABLE_ID@": self.cfg.hub_stable_id,
             "@RUN_SHA256@": hashlib.sha256(self.client_bytes()).hexdigest(),
+            "@CLIENT_VERSION@": __version__,
         }
         for k, v in values.items():
             if not re.fullmatch(r"[A-Za-z0-9.:_-]+", v):
@@ -326,7 +356,10 @@ class Hub:
             ]
             self.bot.send(self.cfg.chat_id, clip_lines(lines) or "Nothing pending.")
         elif text == "/hosts":
-            lines = [f"{render.esc(h['name'])} · enrolled {time.strftime('%Y-%m-%d', time.localtime(h['enrolled_at']))}"
+            lines = [f"{render.esc(h['name'])} · client {render.esc(h['client_version'] or UNKNOWN_CLIENT)}"
+                     f"{' (outdated)' if client_outdated(h['client_version']) else ''}"
+                     f"{' · seen ' + ago(self.store.now() - h['client_seen_at']) if h['client_seen_at'] else ''}"
+                     f" · enrolled {time.strftime('%Y-%m-%d', time.localtime(h['enrolled_at']))}"
                      for h in self.store.hosts()]
             self.bot.send(self.cfg.chat_id, clip_lines(lines) or "No hosts enrolled.")
         elif text == "/start":
@@ -416,6 +449,46 @@ class Hub:
                 self.notify("req", rid)
             for eid in enrs:
                 self.notify("enr", eid)
+            try:
+                self.nudge_outdated()
+            except Exception as e:
+                log("update_nudge_failed", error=f"{type(e).__name__}: {e}")
+
+    def nudge_outdated(self) -> None:
+        """Tell the approver about hosts on an older client: once a host newly falls behind
+        (after a grace period from the hub's upgrade), then at most weekly. Never installs anything."""
+        now = self.store.now()
+        raw = self.store.kv_get("update_nudge")
+        try:
+            state = json.loads(raw or "{}")
+        except ValueError:
+            state = {}
+        if not isinstance(state, dict) or state.get("latest") != __version__:
+            state = {"latest": __version__, "since": now, "notified": [], "sent_at": 0}
+        outdated = sorted(f"{h['name']} {h['client_version'] or UNKNOWN_CLIENT}"
+                          for h in self.store.hosts() if client_outdated(h["client_version"]))
+        # Forget hosts that caught up, so one that falls behind again is reported again.
+        state["notified"] = [x for x in state["notified"] if x in outdated]
+        if not outdated:
+            state["sent_at"] = 0
+        elif now - state["since"] >= UPDATE_NUDGE_GRACE:
+            new = set(outdated) - set(state["notified"])
+            if new or now - state["sent_at"] >= UPDATE_NUDGE_REPEAT:
+                lines = clip_lines([f"• {render.esc(x)}" for x in outdated], render.MAX_RENDERED - 200)
+                self.bot.send(self.cfg.chat_id, f"⬆️ tailnod {render.esc(__version__)} is on the hub. These hosts run an "
+                              f"older client:\n{lines}\nRerun the installer on each (it needs real sudo).")
+                log("update_nudge", latest=__version__, outdated=outdated)
+                state.update(notified=outdated, sent_at=now)
+        encoded = json.dumps(state)
+        if encoded != raw:  # the sweeper calls this every 30 s: write only on change
+            self.store.kv_set("update_nudge", encoded)
+
+
+def ago(seconds: int) -> str:
+    for unit, size in (("d", 86400), ("h", 3600), ("m", 60)):
+        if seconds >= size:
+            return f"{seconds // size}{unit} ago"
+    return "just now"
 
 
 def clip_lines(lines: list[str], limit: int = render.MAX_RENDERED) -> str:
@@ -694,11 +767,15 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(*hub.api_enroll_status(peer, rest[1], wait))
 
             host = hub.authenticate(peer, auth)  # before reading any body
+            client_version = self.headers.get("X-Tailnod-Client")
+            if parse_version(client_version):  # informational; never overwritten by a call without it
+                hub.store.record_client(host["stable_id"], client_version)
             body = self._body() if method == "POST" else {}
             if method == "GET" and rest == ["ping"]:
-                return self._send(200, {"ok": True, "host": host["name"]})
+                return self._send(200, {"ok": True, "host": host["name"], "latest_client": __version__,
+                                        "min_client": MIN_CLIENT_VERSION})
             if method == "POST" and rest == ["requests"]:
-                return self._send(*hub.api_create(peer, host, body))
+                return self._send(*hub.api_create(peer, host, body, client_version))
             if len(rest) >= 2 and rest[0] == "requests":
                 rid = rest[1]
                 if method == "GET" and len(rest) == 2:
@@ -715,7 +792,7 @@ class Handler(BaseHTTPRequestHandler):
             if e.status >= 401:
                 log("http_refused", status=e.status, error=e.message, peer=self.client_address[0], path=self.path[:100])
             try:
-                self._send(e.status, {"error": e.message})
+                self._send(e.status, {"error": e.message, **e.extra})
             except OSError:  # e.g. the read deadline already closed the connection
                 pass
         except (BrokenPipeError, ConnectionResetError):

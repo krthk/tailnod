@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.1 (2026-12-06)
+
+- Clients report their version (`X-Tailnod-Client`), including right after an
+  install or upgrade. The hub shows it per host in `/hosts` and
+  `tailnod-hub hosts`.
+- `nod` notes when a newer client is on the hub. It does not print an install
+  command.
+- Telegram lists hosts on an older client 24 h after a hub upgrade, then at
+  most weekly.
+- `MIN_CLIENT_VERSION` (unset in this release) lets a future security release
+  refuse new requests from older clients with exit 78 until they are
+  upgraded. Clients are never updated automatically.
+
 ## 0.2.0 (2026-12-06)
 
 **Behaviour change:** a terminal is no longer passed to the command

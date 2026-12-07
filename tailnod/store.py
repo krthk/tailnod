@@ -75,6 +75,13 @@ class Store:
         self._db.execute("PRAGMA busy_timeout=5000")
         self._db.execute("PRAGMA foreign_keys=ON")
         self._db.executescript(SCHEMA)
+        # 0.2.1: the client version each host last reported (informational only).
+        with self._txn():  # serialized: the hub and an admin command may open it at once
+            cols = {r[1] for r in self._db.execute("PRAGMA table_info(hosts)")}
+            if "client_version" not in cols:
+                self._db.execute("ALTER TABLE hosts ADD COLUMN client_version TEXT")
+            if "client_seen_at" not in cols:
+                self._db.execute("ALTER TABLE hosts ADD COLUMN client_seen_at INTEGER")
 
     def now(self) -> int:
         return int(self._now())
@@ -111,6 +118,15 @@ class Store:
 
     def hosts(self) -> list[sqlite3.Row]:
         return self._all("SELECT * FROM hosts ORDER BY name")
+
+    def record_client(self, stable_id: str, version: str, every: int = 300) -> None:
+        """Note the client version a host reported; at most one write per `every` seconds unless it changed."""
+        now = self.now()
+        self._exec(
+            "UPDATE hosts SET client_version=?, client_seen_at=? WHERE stable_id=? AND "
+            "(client_version IS NOT ? OR client_seen_at IS NULL OR client_seen_at <= ?)",
+            (version, now, stable_id, version, now - every),
+        )
 
     def revoke(self, name_or_id: str) -> tuple[bool, list[str]]:
         """Delete exactly one matching host and any uncollected token. Returns (deleted, matching names)."""
