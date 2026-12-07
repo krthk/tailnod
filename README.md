@@ -125,27 +125,87 @@ sudo tailnod-hub prune --days 180
 
 In Telegram, `/pending` and `/hosts` give the same lists.
 
-## What it protects against (and what it doesn't)
+## Security model
 
-**Protects against:**
-- a coding agent (or any process running as you) getting root without your
-  explicit, per-command approval;
-- the same agent forging approvals, results or audit records through the hub
-  API;
-- other tailnet devices (phones, devices shared with you) requesting or
-  approving anything;
-- anyone outside the tailnet reaching the hub;
-- the bot token leaking from clients or command lines.
+The full threat model is in [docs/design.md](docs/design.md); this is the
+summary.
 
-**Does not protect against:**
-- someone who is already root on the hub or on a client;
-- someone who controls your Telegram account (they can approve pending
-  requests, but can't create them);
-- an outage of the hub, Tailscale or Telegram. Normal `sudo` with your password
-  keeps working.
+### Who it defends against
+
+A misbehaving process running as *your* Unix user on an enrolled machine,
+typically a coding agent. It can do anything you can, including talking to the
+hub directly. It must not be able to become root except through a command you
+approved.
+
+| Threat | Defence |
+| --- | --- |
+| An agent runs a root command you didn't intend | Every command needs a tap in Telegram. The message shows the exact command, the verified host, the user and the working directory. Each approval runs once and expires. |
+| An agent fakes an approval: forges hub replies, spoofs DNS or routes, sets proxy variables | The root helper ignores the caller's environment. It talks only to the pinned hub address, after the local Tailscale daemon confirms that address belongs to the hub's node. |
+| An agent calls the hub API itself: fakes a result, cancels a request, fills the request slots | Every API call must come from the right node **and** carry that machine's token, which only root can read. |
+| A non-root process on the hub machine poses as the hub while it restarts | The hub listens on a privileged port (743) that only root can open. |
+| You approve the wrong thing | Hidden and control characters are shown visibly, and oversized requests are refused rather than cut off. Warnings flag shells, interpreters, piped input and files you could change after approval. |
+| Other tailnet devices, or attackers on the LAN or internet | The hub accepts only nodes in its own tailnet, and only after enrollment, which you also approve in Telegram. It listens only on its Tailscale address. |
+| The bot token leaks | It exists only on the hub and reaches the service as a systemd credential. It never appears in command lines, the environment, logs or clients. |
+
+**Warned about, not prevented:**
+- **Files changed after approval.** A command that reads a file you can write
+  (`dpkg -i ./x.deb`, `bash script.sh`) can have that file swapped after you
+  tap Approve.
+- **Interactive programs.** Shells and editors on a terminal the agent controls
+  can be driven by keystrokes after approval. Approve them only if you are at
+  that terminal.
 
 Approving `bash -c …`, an editor, or a command that reads user-writable files is
-approving whatever those turn out to do. The warnings point this out.
+approving whatever those turn out to do.
+
+**Not defended:**
+- **Root on the hub machine, or a stolen Telegram account.** Either can approve
+  requests that are already waiting, but can't create or alter them. The client
+  runs the command it sent itself; the hub's reply never decides what runs.
+- **Compromise of Tailscale or Telegram themselves, or root on a client.**
+- **Outages of the hub, Tailscale or Telegram.** There are no approvals then,
+  but normal `sudo` with your password keeps working.
+
+### How the client–hub connection is secured
+
+Plain HTTP, but only inside Tailscale's WireGuard tunnel, with three layers:
+
+1. **Transport: WireGuard.** Traffic between the two machines' Tailscale keys
+   is encrypted and tamper-proof. The hub listens only on its Tailscale
+   address, so nothing on the LAN or internet can reach it.
+2. **The hub checks the client.** On every request the hub asks its own
+   Tailscale daemon which node the connection came from (`tailscale whois`).
+   It requires an exact match on that node's permanent ID (StableID) and on its
+   own tailnet; shared-in devices are refused. The request must also carry the
+   machine's token: 256 random bits issued once at enrollment, stored
+   root-only in `/etc/tailnod/token`. The hub keeps only its SHA-256 hash.
+   The token is what stops a non-root process on an enrolled machine from using
+   the API, even though its traffic comes from the right node.
+3. **The client checks the hub.** `/etc/tailnod/client.json` pins the hub's
+   IP, port and StableID. Before every request, the root helper asks the
+   *local* Tailscale daemon whether that IP still belongs to that StableID. On a
+   mismatch, or if Tailscale is down, it stops with exit 69. The privileged port
+   adds a second guarantee: whatever answers must be root, or have been granted
+   that one capability, as the hub's service is.
+
+**Why no TLS.** WireGuard already provides encryption, integrity and the
+identity of each machine. TLS would add certificates to manage without
+covering anything in the threat model. The remaining gap TLS might close, a
+local user posing as the hub, is closed by the privileged port.
+
+### Where the chain is weakest
+
+- **First install is trust-on-first-use.** The install command finds the hub
+  by name (`tailscale ip -4 <hub>`) and downloads the installer over the
+  tunnel. The installer's own checks (the hub's StableID and the client file's
+  checksum) come from that same hub, so on first install they catch a corrupted
+  download, not a fake hub. What protects first install is that only the hub's
+  node can answer on the privileged port, and only a root process there. After
+  enrollment, every request is pinned.
+- **You trust Tailscale's coordination server**, which decides which keys
+  belong to which node.
+- **Root on the hub machine, or your Telegram account, can approve requests
+  that are already waiting.** Turn on Telegram's two-step verification.
 
 ## Development
 
