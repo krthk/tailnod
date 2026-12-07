@@ -104,9 +104,9 @@ nod [--reason TEXT] [--ttl 10m] [--stdin] [--] COMMAND [ARGS...]
   or revoked, or bad local config, `127` command not found (nothing was sent),
   `130` cancelled.
 
-`nod --help` and `nod --version` work without sudo. The help has the full reference, including guidance
-for coding agents: give a specific `--reason`, allow a tool timeout longer than
-the TTL, and never resubmit a rejected command.
+`nod --help` and `nod --version` work without sudo. The help has the full
+reference, including guidance for coding agents: give a specific `--reason`,
+allow a tool timeout longer than the TTL, and never resubmit a rejected command.
 
 The approval message warns you about:
 - shells, interpreters and wrappers, where the arguments don't show what will
