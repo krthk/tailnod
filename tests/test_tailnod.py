@@ -7,6 +7,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import signal
 import tempfile
 import threading
 import time
@@ -20,7 +21,7 @@ import sys  # noqa: E402
 sys.path.insert(0, str(ROOT))
 
 from tailnod import render  # noqa: E402
-from tailnod.hub import BoundedServer, Handler, Hub, HubConfig  # noqa: E402
+from tailnod.hub import BoundedServer, Handler, HTTPError, Hub, HubConfig  # noqa: E402
 from tailnod.store import Store  # noqa: E402
 from tailnod.tailscale import Peer, TailscaleError, parse_whois  # noqa: E402
 from tailnod.telegram import Bot, TelegramError, _encode  # noqa: E402
@@ -322,8 +323,9 @@ class HubTest(unittest.TestCase):
         sha = hashlib.sha256((ROOT / "client" / "run").read_bytes()).hexdigest()
         self.assertIn(f"RUN_SHA256='{sha}'", script)
 
-    def run_client(self, token, args, decide):
+    def run_client(self, token, args, decide, said=None):
         """Run client.main() against this hub, tapping `decide` once the request appears."""
+        said = [] if said is None else said
         cfg_dir = Path(self.tmp.name) / "etc"
         cfg_dir.mkdir(exist_ok=True)
         (cfg_dir / "client.json").write_text(json.dumps({"hub_ip": "127.0.0.1", "hub_port": self.port, "hub_stable_id": "nodeHUB"}))
@@ -332,7 +334,7 @@ class HubTest(unittest.TestCase):
         def approver():
             deadline = time.monotonic() + 5
             while time.monotonic() < deadline:
-                rows = self.store.pending_requests()
+                rows = [r for r in self.store.pending_requests() if r["status"] == "pending"]
                 if rows:
                     self.tap(f"{decide}:{rows[0]['id']}")
                     return
@@ -341,7 +343,7 @@ class HubTest(unittest.TestCase):
         t = threading.Thread(target=approver)
         t.start()
         with mock.patch.multiple(client, CONFIG_PATH=str(cfg_dir / "client.json"), TOKEN_PATH=str(cfg_dir / "token"),
-                                 verify_hub=lambda cfg: None, say=lambda m: None), \
+                                 verify_hub=lambda cfg: None, say=said.append), \
              mock.patch.object(client.os, "geteuid", lambda: 0), \
              mock.patch.dict(os.environ, {"SUDO_USER": "alice"}):
             try:
@@ -364,6 +366,90 @@ class HubTest(unittest.TestCase):
         # without --stdin a non-terminal stdin is not passed to the command
         self.assertEqual(self.run_client(token, ["sh", "-c", "test \"$(readlink /proc/self/fd/0)\" = /dev/null"], "a"), 0)
         self.assertEqual(self.run_client(token, ["no-such-cmd-xyz"], "a")[:2], ("abort", 127))
+
+    def test_client_start_boundary(self):
+        token = self.enroll()
+        said = []
+        self.assertEqual(self.run_client(token, ["true"], "a", said), 0)
+        self.assertIn("approved; running", said)
+        said = []
+        self.assertEqual(self.run_client(token, ["true"], "r", said)[:2], ("abort", client.EX_NOPERM))
+        self.assertNotIn("approved; running", said)
+        # the hub refuses the start: nothing ran, and nod never claimed it did
+        said = []
+        with mock.patch.object(self.hub, "api_started", side_effect=HTTPError(409, "approval expired")):
+            self.assertEqual(self.run_client(token, ["true"], "a", said)[:2], ("abort", client.EX_TEMPFAIL))
+        self.assertNotIn("approved; running", said)
+        # a signal while /started is in flight: the command does not run and the hub is told
+        said = []
+        real_started = self.hub.api_started
+
+        def started_then_signal(*a, **k):
+            result = real_started(*a, **k)
+            os.kill(os.getpid(), signal.SIGTERM)
+            time.sleep(0.2)
+            return result
+
+        marker = Path(self.tmp.name) / "ran"
+        with mock.patch.object(self.hub, "api_started", side_effect=started_then_signal):
+            code = self.run_client(token, ["touch", str(marker)], "a", said)
+        self.assertEqual(code, client.EX_CANCELLED)
+        self.assertFalse(marker.exists())
+        self.assertNotIn("approved; running", said)
+        row = [r for r in self.store._all("SELECT * FROM requests") if str(marker) in r["argv"]][0]
+        self.assertEqual((row["status"], row["exit_code"]), ("done", client.EX_CANCELLED))
+        self.assertEqual(signal.getsignal(signal.SIGTERM), signal.SIG_DFL)
+
+    def test_revoked_while_waiting_is_config_error(self):
+        token = self.enroll()
+
+        def revoke_soon():
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and not self.store.pending_requests():
+                time.sleep(0.05)
+            self.store.revoke(HOST_A.stable_id)
+            self.hub.notify()
+
+        threading.Thread(target=revoke_soon, daemon=True).start()
+        with mock.patch.object(client, "WAIT", 1):
+            code = self.run_client(token, ["true"], "none")
+        self.assertEqual(code[:2], ("abort", client.EX_CONFIG))
+
+    def test_expired_requests_do_not_count_toward_limit(self):
+        token = self.enroll()
+        for _ in range(3):
+            self.assertEqual(self.request(token, ttl=60)[1], 201)
+        self.assertEqual(self.request(token, ttl=60)[1], 429)
+        self.clock[0] += 61  # expired, not yet swept
+        self.assertEqual(self.request(token, ttl=60)[1], 201)
+
+    def test_auth_before_body_methods_and_enroll_limit(self):
+        # unauthenticated POST with a large declared body is refused without waiting for it
+        t0 = time.monotonic()
+        resp = self.raw(b"POST /v1/requests HTTP/1.1\r\nHost: x\r\nContent-Length: 60000\r\n\r\n")
+        self.assertIn(b" 401 ", resp.split(b"\r\n", 1)[0])
+        self.assertLess(time.monotonic() - t0, 2)
+        resp = self.raw(b"HEAD /install.sh HTTP/1.1\r\nHost: x\r\n\r\n")
+        self.assertIn(b" 405 ", resp.split(b"\r\n", 1)[0])
+        big = b"x" * 2000
+        resp = self.raw(b"POST /v1/enroll HTTP/1.1\r\nHost: x\r\nContent-Length: 2000\r\n\r\n" + big)
+        self.assertIn(b" 413 ", resp.split(b"\r\n", 1)[0])
+
+    def test_read_deadline_and_per_peer_cap(self):
+        import socket
+        with mock.patch("tailnod.hub.READ_DEADLINE", 0.5), mock.patch("tailnod.hub.MAX_HANDLERS_PER_PEER", 2):
+            slow = [socket.create_connection(("127.0.0.1", self.port), timeout=5) for _ in range(2)]
+            for s in slow:
+                s.sendall(b"GET /inst")  # trickle: never finish the request line
+            time.sleep(0.1)
+            resp = self.raw(b"GET /install.sh HTTP/1.1\r\nHost: x\r\n\r\n")
+            self.assertIn(b" 503 ", resp.split(b"\r\n", 1)[0])  # this peer already holds its share
+            for s in slow:  # the deadline closes the trickling connections
+                self.assertEqual(s.recv(100), b"")
+                s.close()
+            time.sleep(0.1)
+            resp = self.raw(b"GET /install.sh HTTP/1.1\r\nHost: x\r\n\r\n")
+            self.assertIn(b" 200 ", resp.split(b"\r\n", 1)[0])
 
     def raw(self, request: bytes) -> bytes:
         import socket
@@ -537,6 +623,32 @@ class ClientTest(unittest.TestCase):
             # root-owned symlink in a root directory pointing at a user-writable target
             self.assertTrue(client.user_writable(str(f)))
             self.assertFalse(client.user_writable("/etc/hostname"))
+
+    def test_new_paths_and_more_wrappers(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertTrue(client.user_writable(str(Path(d) / "not-yet" / "pkg.deb")))
+            w = client.compute_warnings(["/usr/bin/dpkg", "-i", f"{d}/later.deb"], "/usr/bin/dpkg", "/", "none")
+            self.assertTrue(any("later.deb" in x for x in w), w)
+        self.assertFalse(client.user_writable("/etc/tailnod-test-does-not-exist/x.conf"))
+        for name in ("sed", "script", "tmux", "screen"):
+            self.assertTrue(client.SHELLISH.match(name), name)
+
+    def test_bad_local_config_is_exit_78(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg, tok = Path(d) / "client.json", Path(d) / "token"
+            tok.write_text("ab" * 32 + "\n")
+            for bad in ("{not json", json.dumps({"hub_ip": "1.2.3.4", "hub_port": "x", "hub_stable_id": "n"}), "[]"):
+                cfg.write_text(bad)
+                with mock.patch.multiple(client, CONFIG_PATH=str(cfg), TOKEN_PATH=str(tok)):
+                    with self.assertRaises(client.Abort) as cm:
+                        client.load_config()
+                self.assertEqual(cm.exception.code, client.EX_CONFIG)
+            cfg.write_text(json.dumps({"hub_ip": "1.2.3.4", "hub_port": 743, "hub_stable_id": "n"}))
+            tok.write_text("short\n")
+            with mock.patch.multiple(client, CONFIG_PATH=str(cfg), TOKEN_PATH=str(tok)):
+                with self.assertRaises(client.Abort) as cm:
+                    client.load_config()
+            self.assertEqual(cm.exception.code, client.EX_CONFIG)
 
     def test_clean_env_drops_proxies(self):
         with mock.patch.dict(os.environ, {"http_proxy": "http://127.0.0.1:9", "TERM": "xterm-256color",

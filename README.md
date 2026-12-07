@@ -47,24 +47,34 @@ sudo tailnod-hub test
 sudo systemctl enable --now tailnod-hub
 ```
 
-The hub listens on TCP 7443 on its Tailscale address. In your tailnet policy,
-allow your own devices to reach it, for example
-`{"action": "accept", "src": ["autogroup:member"], "dst": ["tag:yourhub:7443"]}`,
+The hub listens on TCP 743 on its Tailscale address. The port is deliberately
+below 1024: no non-root process on the hub machine can take it over while the
+hub is restarting and pretend to be the hub. The unit grants the service only
+`CAP_NET_BIND_SERVICE` for this. In your tailnet policy, allow your own devices
+to reach it, for example
+`{"action": "accept", "src": ["autogroup:member"], "dst": ["tag:yourhub:743"]}`,
 or the equivalent grant.
+
+If the hub's state lives on a filesystem that is mounted late (a ZFS dataset,
+say), add a drop-in so the unit also requires that mount:
+`AssertPathIsMountPoint=/path/to/state` under `[Service]`. The unit already
+refuses to start unless the state directory exists and belongs to `tailnod`.
 
 ## Add a machine
 
 ```bash
-ip=$(tailscale ip -4 <hub-name>) && curl -fsSL "http://$ip:7443/install.sh" | sudo bash
+sudo sh -c 'curl -q --noproxy "*" -fsSL "http://$(tailscale ip -4 <hub-name>):743/install.sh" | bash'
 ```
 
 Then tap **Enroll** in Telegram. The hub address is resolved through
 tailscaled, not through LAN DNS, and the installer verifies the hub's Tailscale
-identity before it installs anything.
+identity before it installs anything. The download runs as root, so no user
+proxy setting or `~/.curlrc` can swap the script on its way in.
 
-- Retry enrollment: `curl … | sudo bash -s -- --enroll`
-- Upgrade: run the same install command again.
-- Uninstall: `curl … | sudo bash -s -- --uninstall`, then
+- Retry enrollment: end the command with `| bash -s -- --enroll'`.
+- Upgrade: run the same install command again. After upgrading the hub, upgrade
+  each client, including the hub machine's own.
+- Uninstall: end the command with `| bash -s -- --uninstall'`, then
   `sudo tailnod-hub revoke <host>` on the hub.
 
 Works with classic sudo and with sudo-rs (the installer writes one plain

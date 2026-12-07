@@ -1,6 +1,6 @@
 # tailnod design
 
-Status: v3.1, revised after review rounds 1–3 (Gemini 4 Neon); implemented. The client command is `nod`.
+Status: v3.2, revised after review rounds 1–7 (Gemini 4 Neon); implemented and deployed. The client command is `nod`.
 
 ## Goal
 
@@ -33,6 +33,7 @@ except through tailnod.
 | T5 | Other tailnet devices (phones, shared-in nodes) | Every endpoint requires a peer in the hub's own tailnet (exact `<host>.<suffix>` match). Shared-in devices are refused. Requests need enrollment, which needs an explicit approval in Telegram. Only the configured Telegram user, in its private chat, can decide anything. |
 | T6 | Internet or LAN attackers | The hub binds only its Tailscale IPv4 address and has no public endpoint. Telegram is reached outbound over TLS. |
 | T7 | Bot token leakage | The token lives only on the hub, is set from stdin, and reaches the service as a systemd credential. It never appears in arguments, the environment, logs or clients. |
+| T8 | A non-root process on the hub machine impersonates the hub while it is down (restart, crash, boot) and answers "approved" | Clients pin the hub's node, not its process, so the hub listens on a privileged port (default 743) that only root or a process with `CAP_NET_BIND_SERVICE` can bind. The service gets exactly that capability. The client installer is downloaded as root with `curl -q --noproxy '*'`, so user proxy settings and `~/.curlrc` cannot redirect it either. |
 
 **Residual risks, stated plainly.** These are mitigated by warnings, not prevented:
 
@@ -44,7 +45,7 @@ except through tailnod.
   passes `--stdin`. In that case the message warns that the command reads input
   the approver can't see. When input really is piped (a pipe or a file) but
   `--stdin` wasn't given, the client tells the requester it was dropped, so
-  `… | tailnod tee FILE` can't silently truncate FILE. This is a usability
+  `… | nod tee FILE` can't silently truncate FILE. This is a usability
   default, not a hard control: an agent that allocates its own pseudo-terminal
   looks like a terminal.
 - **Interactive programs.** An interactive program run on a terminal the agent
@@ -76,7 +77,7 @@ command allowlists or policy languages, replacing `sudo`.
  ┌───────────────────────┐ tailnet WG ┌───────────────────────────┐ HTTPS ┌────────┐
  │ nod CMD...            │            │ tailnod-hub (user         │──────►│ bot    │
  │  └ sudo -n …/run ─────┼───────────►│  tailnod, sandboxed)      │◄──────│ (you)  │
- │    (root, python3 -I, │ ◄──────────│  HTTP on 100.x:7443       │getUpd.└────────┘
+ │    (root, python3 -I, │ ◄──────────│  HTTP on 100.x:743        │getUpd.└────────┘
  │     waits, runs cmd)  │ long-poll  │  whois + bearer token     │
  └───────────────────────┘            │  SQLite (WAL)             │
                                       └───────────────────────────┘
@@ -290,17 +291,19 @@ effect.
 1. Optionally, create a dedicated directory or dataset for state and pass it as
    `--state-dir`.
 2. Run `sudo ./install-hub.sh [--state-dir DIR]`. It creates the `tailnod` user, installs
-   `/usr/local/lib/tailnod-hub`, the unit and the mount-guard drop-in, and
-   enables the service.
+   `/usr/local/lib/tailnod-hub` and the unit, and gives the state directory to
+   `tailnod` (recursively, so a restored directory works after a rebuild). It
+   enables the service once the token and approver are set. For state on a
+   late-mounted filesystem, add `AssertPathIsMountPoint=` in a drop-in.
 3. Run `sudo tailnod-hub set-token` and paste the token on stdin.
 4. Run `sudo tailnod-hub set-approver <telegram-user-id>`.
 5. Send `/start` to the bot, then run `sudo tailnod-hub test`.
-6. Tailnet policy: allow your devices to reach the hub on TCP 7443 (for example
-   `tag:<hub-tag>:7443`).
+6. Tailnet policy: allow your devices to reach the hub on TCP 743 (for example
+   `tag:<hub-tag>:743`).
 
 **Client (each machine).**
 ```
-ip=$(tailscale ip -4 <hub-name>) && curl -fsSL "http://$ip:7443/install.sh" | sudo bash
+sudo sh -c 'curl -q --noproxy "*" -fsSL "http://$(tailscale ip -4 <hub-name>):743/install.sh" | bash'
 ```
 The hub is resolved through tailscaled, never through LAN DNS. The command fails
 closed if Tailscale is down or the hub isn't in the tailnet.
@@ -320,8 +323,8 @@ The installer:
   Telegram.**
 
 Afterwards, with `$hub` set as in the install command:
-- `curl … | sudo bash -s -- --enroll` retries an enrollment that timed out.
-- `curl … | sudo bash -s -- --uninstall` removes the client.
+- Ending the command with `| bash -s -- --enroll'` retries an enrollment that timed out.
+- Ending it with `| bash -s -- --uninstall'` removes the client.
 - Re-running the installer upgrades the client.
 
 ## Hub HTTP API (tailnet only, JSON)
@@ -362,3 +365,4 @@ Antigravity CLI in read-only mode.
 | 3 | Implementation | Fixed: negative `Content-Length`, keep-alive slot exhaustion, non-atomic caps, dangling-symlink warning bypass, private-chat check, installer trap and token handling, client error paths, revoke/sweep interaction. Added: stdin closed off by default. |
 | 4 | Fixes | Fixed: transaction lock leak on a failed `BEGIN`. Added: notice when piped stdin is dropped. |
 | 5 | Final diff | Ship. |
+| 6 | Deployment and whole session | Fixed: hub impersonation through an unprivileged port (moved to 743), user proxy or `~/.curlrc` redirecting the installer download, slow-request slot exhaustion (total read deadline, per-peer cap, authentication before reading bodies), "approved; running" printed before the hub confirmed the start, a signal race at the start, exit codes for revocation and bad local config, warnings for paths created after approval, wrappers missing from the shell list. |

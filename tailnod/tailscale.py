@@ -94,10 +94,3 @@ def self_ipv4() -> str:
         if line:
             return line
     raise TailscaleError("no Tailscale IPv4 address")
-
-
-def magicdns_suffix() -> str:
-    suffix = str(self_status().get("MagicDNSSuffix") or "").strip(".")
-    if not suffix:
-        raise TailscaleError("MagicDNS suffix unavailable; enable MagicDNS")
-    return suffix

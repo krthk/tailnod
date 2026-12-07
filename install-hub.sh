@@ -40,7 +40,8 @@ if [[ ! -d "$STATE_DIR" ]]; then
   install -d -o root -g root -m 0755 "$parent"
   install -d -o tailnod -g tailnod -m 0700 "$STATE_DIR"
 fi
-chown tailnod:tailnod "$STATE_DIR"
+# Recursive: after an OS-disk rebuild the tailnod user may come back with different ids.
+chown -R tailnod:tailnod "$STATE_DIR"
 chmod 0700 "$STATE_DIR"
 
 # Code: root-owned, world-readable, nothing writable by the service.
@@ -78,7 +79,7 @@ else
   cat <<MSG
 tailnod hub installed. Next:
   sudo tailnod-hub set-token                     # paste the BotFather token (input hidden)
-  sudo tailnod-hub set-approver <your-telegram-user-id> --state-dir $STATE_DIR
+  sudo tailnod-hub set-approver <your-telegram-user-id>
   # send /start to the bot from that Telegram account, then:
   sudo tailnod-hub test
   sudo systemctl enable --now tailnod-hub

@@ -10,6 +10,7 @@ import json
 import queue
 import re
 import secrets
+import socket
 import threading
 import time
 from dataclasses import dataclass, field
@@ -25,6 +26,8 @@ from .telegram import Bot, TelegramError
 
 HEX32 = re.compile(r"^[0-9a-f]{32}$")
 MAX_BODY = 64 * 1024
+MAX_ENROLL_BODY = 1024
+READ_DEADLINE = 10  # seconds to receive a whole request (line, headers and body)
 MAX_WAIT = 25
 ENROLL_TTL = 600
 ENROLL_COOLDOWN = 60
@@ -32,6 +35,7 @@ MAX_OPEN_PER_HOST = 3
 MAX_TTL = 3600
 MIN_TTL = 30
 MAX_HANDLERS = 32
+MAX_HANDLERS_PER_PEER = 8
 
 
 def log(event: str, **fields: Any) -> None:
@@ -464,24 +468,50 @@ class BoundedServer(ThreadingHTTPServer):
     def __init__(self, addr, handler, hub: Hub):
         self.hub = hub
         self.slots = threading.BoundedSemaphore(MAX_HANDLERS)
+        self.per_peer: dict[str, int] = {}
+        self.per_peer_lock = threading.Lock()
         super().__init__(addr, handler)
 
+    def _reject(self, request) -> None:
+        try:
+            request.settimeout(1.0)
+            request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        except OSError:
+            pass
+        self.shutdown_request(request)
+
     def process_request(self, request, client_address):
+        ip = client_address[0]
+        with self.per_peer_lock:  # one peer may not take all the slots
+            full = self.per_peer.get(ip, 0) >= MAX_HANDLERS_PER_PEER
+            if not full:
+                self.per_peer[ip] = self.per_peer.get(ip, 0) + 1
+        if full:
+            return self._reject(request)
         if not self.slots.acquire(blocking=False):
-            try:
-                request.settimeout(1.0)
-                request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-            except OSError:
-                pass
-            self.shutdown_request(request)
-            return
-        super().process_request(request, client_address)
+            self._release_peer(ip)
+            return self._reject(request)
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.slots.release()
+            self._release_peer(ip)
+            raise
+
+    def _release_peer(self, ip: str) -> None:
+        with self.per_peer_lock:
+            n = self.per_peer.get(ip, 1) - 1
+            if n > 0:
+                self.per_peer[ip] = n
+            else:
+                self.per_peer.pop(ip, None)
 
     def process_request_thread(self, request, client_address):
         try:
             super().process_request_thread(request, client_address)
         finally:
             self.slots.release()
+            self._release_peer(client_address[0])
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -494,6 +524,27 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):  # quiet; state changes are logged by the hub
         pass
 
+    def setup(self) -> None:
+        super().setup()
+        # `timeout` bounds each read; this bounds the whole request, so a client that
+        # trickles bytes cannot hold a slot. Cancelled once the request is read.
+        self._read_timer = threading.Timer(READ_DEADLINE, self._read_expired)
+        self._read_timer.daemon = True
+        self._read_timer.start()
+
+    def _read_expired(self) -> None:
+        try:
+            self.connection.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def _request_read(self) -> None:
+        self._read_timer.cancel()
+
+    def finish(self) -> None:
+        self._read_timer.cancel()
+        super().finish()
+
     def _send(self, status: int, payload: Any, ctype: str = "application/json") -> None:
         body = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
         self.send_response(status)
@@ -505,14 +556,17 @@ class Handler(BaseHTTPRequestHandler):
         self.close_connection = True
         self.wfile.write(body)
 
-    def _body(self) -> dict:
+    def _body(self, limit: int = MAX_BODY) -> dict:
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             raise HTTPError(400, "bad Content-Length")
-        if length < 0 or length > MAX_BODY:
+        if length < 0 or length > limit:
             raise HTTPError(413, "bad request body length")
         raw = self.rfile.read(length) if length else b"{}"
+        self._request_read()
+        if len(raw) != length:
+            raise HTTPError(400, "incomplete request body")
         try:
             body = json.loads(raw)
         except json.JSONDecodeError:
@@ -532,7 +586,8 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 wait = 0.0
             peer = hub.peer_for(self.client_address[0])
-            body = self._body() if method == "POST" else {}
+            if method != "POST":
+                self._request_read()
             auth = self.headers.get("Authorization")
 
             if method == "GET" and parts == ["install.sh"]:
@@ -543,11 +598,12 @@ class Handler(BaseHTTPRequestHandler):
                 raise HTTPError(404, "not found")
             rest = parts[1:]
             if method == "POST" and rest == ["enroll"]:
-                return self._send(*hub.api_enroll(peer, body))
+                return self._send(*hub.api_enroll(peer, self._body(MAX_ENROLL_BODY)))
             if method == "GET" and len(rest) == 2 and rest[0] == "enroll" and HEX32.match(rest[1]):
                 return self._send(*hub.api_enroll_status(peer, rest[1], wait))
 
-            host = hub.authenticate(peer, auth)
+            host = hub.authenticate(peer, auth)  # before reading any body
+            body = self._body() if method == "POST" else {}
             if method == "GET" and rest == ["ping"]:
                 return self._send(200, {"ok": True, "host": host["name"]})
             if method == "POST" and rest == ["requests"]:
@@ -583,6 +639,19 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         self._dispatch("POST")
 
+    def _not_allowed(self):
+        self._request_read()
+        self._send(405, {"error": "method not allowed"})
+
+    do_HEAD = do_PUT = do_DELETE = do_PATCH = do_OPTIONS = _not_allowed
+
+
+def unprivileged_port_start() -> int:
+    try:
+        return int(Path("/proc/sys/net/ipv4/ip_unprivileged_port_start").read_text())
+    except (OSError, ValueError):
+        return 1024
+
 
 def serve(hub: Hub) -> None:
     server = BoundedServer((hub.cfg.bind_ip, hub.cfg.port), Handler, hub)
@@ -594,6 +663,9 @@ def serve(hub: Hub) -> None:
     for t in threads:
         t.start()
     log("hub_started", bind=f"{hub.cfg.bind_ip}:{hub.cfg.port}", tailnet=hub.cfg.tailnet_suffix)
+    if hub.cfg.port >= unprivileged_port_start():
+        log("warning", message=f"port {hub.cfg.port} is unprivileged: a local non-root process could take it "
+            "while the hub is down and impersonate it; use a port below 1024 (set-approver --port 743)")
     try:
         server.serve_forever(poll_interval=0.5)
     finally:

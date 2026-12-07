@@ -37,7 +37,7 @@ SHELLISH = re.compile(
     r"^(sh|bash|dash|zsh|fish|ksh|mksh|csh|tcsh|busybox|env|xargs|find|sudo|su|doas|runuser|setpriv|"
     r"awk|gawk|mawk|nawk|make|perl[0-9.]*|ruby[0-9.]*|node|nodejs|python[0-9.]*|php[0-9.]*|lua[0-9.]*|"
     r"tclsh[0-9.]*|nsenter|chroot|systemd-run|unshare|watch|nohup|timeout|nice|ionice|setsid|stdbuf|"
-    r"strace|ltrace|gdb|vi|vim|nvim|nano|emacs|less|more|man|git)$"
+    r"strace|ltrace|gdb|vi|vim|nvim|nano|emacs|less|more|man|git|script|tmux|screen|sed)$"
 )
 USAGE = "usage: nod [--reason TEXT] [--ttl DURATION] [--stdin] [--] COMMAND [ARGS...]"
 
@@ -88,12 +88,13 @@ How the command runs:
 
 Exit status:
   0-255  the command's own status, once "nod: approved; running" is printed
-         (126 cannot execute, 127 not found, 128+N killed by signal N)
+         (126 cannot execute, 128+N killed by signal N). 127: not found,
+         either before any request is sent or when the command starts
   {EX_USAGE}     bad arguments, or the request was refused as malformed or too long
   {EX_UNAVAILABLE}     hub unreachable or unverifiable, or Telegram down; nothing ran
   {EX_TEMPFAIL}     no decision before the TTL, or too many open requests; nothing ran
   {EX_NOPERM}     REJECTED by the approver; nothing ran. Do not retry it.
-  {EX_CONFIG}     this host is not enrolled, or nod was not run via the wrapper
+  {EX_CONFIG}     host not enrolled or revoked, bad local config, or not run via nod
   {EX_CANCELLED}    interrupted while waiting; the request was withdrawn
 
 For agents and scripts:
@@ -213,21 +214,20 @@ def root_controlled(path: str) -> bool:
 
 
 def user_writable(path: str) -> bool:
-    """The path (or what it points to) or its parent directory is not root-controlled."""
-    for p, follow in ((path, False), (path, True), (os.path.dirname(path) or "/", True)):
-        try:
-            st = os.stat(p) if follow else os.lstat(p)
-        except OSError:
-            if follow and p == path:
-                return True  # dangling symlink: its target can be created later
-            continue
-        if stat.S_ISLNK(st.st_mode):
-            if st.st_uid != 0:
+    """Could the requesting user change what this path refers to after approval?
+
+    True unless the path itself (as a link) and everything it resolves to are root-controlled
+    all the way up. A path that does not exist yet is judged by its nearest existing
+    ancestor, which is where it could be created."""
+    if not os.path.lexists(path):
+        p = path
+        while not os.path.lexists(p):
+            parent = os.path.dirname(p)
+            if parent == p:
                 return True
-            continue
-        if st.st_uid != 0 or st.st_mode & 0o022:
-            return True
-    return False
+            p = parent
+        return not (root_controlled(p) and root_controlled(os.path.realpath(p)))
+    return not (root_controlled(path) and root_controlled(os.path.realpath(path)))
 
 
 def path_args(argv: list[str], cwd: str):
@@ -236,7 +236,8 @@ def path_args(argv: list[str], cwd: str):
         if not candidate or candidate.startswith("-"):
             continue
         p = candidate if candidate.startswith("/") else os.path.join(cwd, candidate)
-        if os.path.lexists(p):
+        # Existing paths, plus anything path-like that could be created after approval.
+        if os.path.lexists(p) or "/" in candidate:
             yield candidate, os.path.normpath(p)
 
 
@@ -308,8 +309,15 @@ def load_config() -> tuple[dict, str]:
             token = f.read().strip()
     except FileNotFoundError as e:
         raise Abort(f"{e.filename} missing: this host is not enrolled (re-run the installer)", EX_CONFIG)
-    if not isinstance(cfg, dict) or not all(k in cfg for k in ("hub_ip", "hub_port", "hub_stable_id")):
-        raise Abort(f"{CONFIG_PATH} is incomplete; re-run the installer", EX_CONFIG)
+    except (OSError, ValueError) as e:
+        raise Abort(f"cannot read the tailnod configuration ({type(e).__name__}); re-run the installer", EX_CONFIG)
+    try:
+        ok = (isinstance(cfg, dict) and isinstance(cfg.get("hub_ip"), str) and isinstance(cfg.get("hub_stable_id"), str)
+              and 0 < int(cfg.get("hub_port")) < 65536 and re.fullmatch(r"[0-9a-f]{64}", token) is not None)
+    except (TypeError, ValueError):
+        ok = False
+    if not ok:
+        raise Abort(f"{CONFIG_PATH} or {TOKEN_PATH} is invalid; re-run the installer", EX_CONFIG)
     return cfg, token
 
 
@@ -347,7 +355,8 @@ def wait_for_decision(hub: Hub, rid: str, expires_at: int) -> str:
                 return str(body["status"])
             continue
         if status in (401, 403, 404):
-            raise Abort(f"hub refused the status check ({status}): {body.get('error', '')}", EX_UNAVAILABLE)
+            code = EX_CONFIG if status == 401 else EX_UNAVAILABLE  # 401: this host was revoked
+            raise Abort(f"hub refused the status check ({status}): {body.get('error', '')}", code)
         # Network error or 5xx: back off, but give up once the request must have expired.
         if time.time() > expires_at + 30:
             raise Abort("lost contact with the hub; the request has expired", EX_TEMPFAIL)
@@ -362,9 +371,32 @@ def cancel(hub: Hub, rid: str) -> None:
         pass
 
 
+def report_result(hub: Hub, rid: str, code: int) -> None:
+    for _ in range(3):
+        try:
+            status, _ = hub.call("POST", f"/v1/requests/{rid}/result", {"exit_code": code})
+            if status in (200, 409):
+                return
+        except (OSError, http.client.HTTPException):
+            pass
+        time.sleep(1)
+
+
 def run_approved(hub: Hub, rid: str, argv: list[str], real_path: str, stdin_mode: str) -> int:
+    child: subprocess.Popen | None = None
+    caught: list[int] = []
+
+    def hold(signum, _frame):
+        caught.append(signum)
+
+    # A signal during /started must not leave the hub showing "running" for a
+    # command that never starts: hold signals until we know which side we are on.
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, hold)
     status, body = 0, {}
     for attempt in range(3):  # /started is idempotent for this host
+        if caught:
+            break
         try:
             status, body = hub.call("POST", f"/v1/requests/{rid}/started", {})
             if status < 500:
@@ -372,10 +404,20 @@ def run_approved(hub: Hub, rid: str, argv: list[str], real_path: str, stdin_mode
         except (OSError, http.client.HTTPException):
             pass
         time.sleep(1 + attempt)
+    if status != 200 or caught:
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(sig, signal.SIG_DFL)
     if status != 200:
+        if caught:
+            cancel(hub, rid)
+            say("cancelled; nothing ran")
+            return EX_CANCELLED
         raise Abort(f"hub did not confirm the start; nothing ran: {body.get('error', status or 'unreachable')}", EX_TEMPFAIL)
-    child: subprocess.Popen | None = None
-    caught: list[int] = []
+    if caught:
+        report_result(hub, rid, EX_CANCELLED)
+        say("cancelled before the command started; nothing ran")
+        return EX_CANCELLED
+    say("approved; running")
 
     def forward(signum, _frame):
         if child is None:
@@ -410,13 +452,7 @@ def run_approved(hub: Hub, rid: str, argv: list[str], real_path: str, stdin_mode
         code = 128 - code if code < 0 else code
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, signal.SIG_DFL)
-    for _ in range(3):
-        try:
-            status, _ = hub.call("POST", f"/v1/requests/{rid}/result", {"exit_code": code})
-            if status in (200, 409):
-                break
-        except (OSError, http.client.HTTPException):
-            time.sleep(1)
+    report_result(hub, rid, code)
     return code
 
 
@@ -429,7 +465,10 @@ def main(args: list[str]) -> int:
     user = os.environ.get("SUDO_USER", "")
     if not USER_RE.match(user) or user == "root":
         raise Abort("run this through the nod command as a normal user", EX_CONFIG)
-    cwd = os.getcwd()
+    try:
+        cwd = os.getcwd()
+    except OSError:
+        raise Abort("the current directory no longer exists; cd somewhere else", EX_USAGE)
     abs_path = resolve(command[0], cwd)
     if not abs_path:
         raise Abort(f"{command[0]}: command not found on {SECURE_PATH}", 127)
@@ -474,7 +513,6 @@ def main(args: list[str]) -> int:
             raise Abort("request rejected by the approver; nothing ran (do not retry)", EX_NOPERM)
         if decision != "approved":
             raise Abort(f"request {decision}; nothing ran", EX_TEMPFAIL)
-        say("approved; running")
         return run_approved(hub, rid, argv, real_path, stdin_mode)
     except Interrupted:
         if created:

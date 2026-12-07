@@ -21,7 +21,8 @@ CONFIG_PATH = CONFIG_DIR / "config.json"
 TOKEN_PATH = CONFIG_DIR / "bot.token"
 SERVICE_USER = "tailnod"
 LIB_DIR = Path(__file__).resolve().parent.parent
-DEFAULT_PORT = 7443
+DEFAULT_PORT = 743  # privileged: no local non-root process can take it while the hub is down
+UNIT_PATH = Path("/etc/systemd/system/tailnod-hub.service")
 
 
 def die(msg: str, code: int = 1) -> None:
@@ -107,6 +108,17 @@ def cmd_set_token(args) -> None:
     print(f"Saved token for @{me.get('username')}. Restart the hub: sudo systemctl restart tailnod-hub")
 
 
+def installed_state_dir() -> str | None:
+    """The state directory install-hub.sh rendered into the unit, so set-approver needs no --state-dir."""
+    try:
+        for line in UNIT_PATH.read_text().splitlines():
+            if line.startswith("ReadWritePaths="):
+                return line.split("=", 1)[1].strip() or None
+    except OSError:
+        pass
+    return None
+
+
 def cmd_set_approver(args) -> None:
     require_root()
     gid = service_gid()
@@ -117,12 +129,17 @@ def cmd_set_approver(args) -> None:
         die("the approver must be a Telegram user id (a positive number), not a group")
     cfg["approver_id"] = int(args.telegram_user_id)
     cfg["chat_id"] = int(args.telegram_user_id)  # the approver's private chat with the bot
-    if args.port:
-        cfg["port"] = int(args.port)
+    if args.port is not None:
+        if not 1 <= args.port <= 65535:
+            die("--port must be between 1 and 65535")
+        if args.port >= 1024:
+            print(f"warning: port {args.port} is unprivileged; a local non-root process could take it while the hub "
+                  "is down and impersonate the hub. Prefer a port below 1024.", file=sys.stderr)
+        cfg["port"] = args.port
     if args.state_dir:
         cfg["state_dir"] = str(Path(args.state_dir).resolve())
     cfg.setdefault("port", DEFAULT_PORT)
-    cfg.setdefault("state_dir", "/var/lib/tailnod-hub")
+    cfg.setdefault("state_dir", installed_state_dir() or "/var/lib/tailnod-hub")
     CONFIG_DIR.mkdir(mode=0o750, exist_ok=True)
     os.chown(CONFIG_DIR, 0, gid)
     os.chmod(CONFIG_DIR, 0o750)

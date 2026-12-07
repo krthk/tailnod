@@ -1,10 +1,11 @@
 #!/bin/bash
 # tailnod client installer, rendered and served by the tailnod hub.
 #
-#   ip=$(tailscale ip -4 HUBNAME) && curl -fsSL "http://$ip:@HUB_PORT@/install.sh" | sudo bash
-#   ... | sudo bash -s -- --enroll       retry enrollment
-#   ... | sudo bash -s -- --uninstall    remove the client
-#   ... | sudo bash -s -- --user NAME    choose the sudoers user when not run via sudo
+#   sudo sh -c 'curl -q --noproxy "*" -fsSL "http://$(tailscale ip -4 HUBNAME):@HUB_PORT@/install.sh" | bash'
+#   ... | bash -s -- --enroll'       retry enrollment
+#   ... | bash -s -- --uninstall'    remove the client
+#   ... | bash -s -- --user NAME'    choose the sudoers user when not run via sudo
+# The download runs as root so that no user proxy setting or ~/.curlrc can swap the script.
 #
 # The whole script is one function so that a truncated download runs nothing.
 
@@ -23,7 +24,9 @@ main() {
     case "$1" in
       --enroll) mode=enroll; shift ;;
       --uninstall) mode=uninstall; shift ;;
-      --user) user="${2:-}"; shift 2 ;;
+      --user)
+        [[ $# -ge 2 && -n "$2" ]] || { echo "tailnod installer: --user needs a user name" >&2; return 2; }
+        user="$2"; shift 2 ;;
       *) echo "tailnod installer: unknown option $1" >&2; return 2 ;;
     esac
   done
@@ -31,13 +34,13 @@ main() {
   say() { printf 'tailnod: %s\n' "$*" >&2; }
   fail() { say "$*"; exit 1; }
 
-  [[ "$(id -u)" == 0 ]] || fail "run as root: curl ... | sudo bash"
+  [[ "$(id -u)" == 0 ]] || fail "run as root: sudo sh -c 'curl ... | bash'"
   [[ "$(uname -s)" == Linux ]] || fail "only Linux is supported"
 
   if [[ "$mode" == uninstall ]]; then
     rm -f "$SUDOERS" "$WRAPPER"
     rm -rf "$LIBEXEC" "$ETC"
-    say "removed. The host is still enrolled on the hub: run 'sudo tailnod-hub revoke $(hostname)' there."
+    say "removed. The host is still enrolled on the hub: on the hub, find it with 'sudo tailnod-hub hosts' and run 'sudo tailnod-hub revoke NAME'."
     return 0
   fi
 
@@ -57,21 +60,22 @@ main() {
   got="$("$ts" whois --json -- "$HUB_IP" 2>/dev/null | /usr/bin/python3 -I -c 'import json,sys; print(json.load(sys.stdin)["Node"]["StableID"])' 2>/dev/null)" || got=""
   [[ "$got" == "$HUB_STABLE_ID" ]] || fail "cannot verify the hub ${HUB_IP} through Tailscale (is Tailscale up on this machine?)"
 
-  hub() { curl --noproxy '*' -fsS --max-time "${CURL_MAX:-15}" "$@"; }
+  hub() { curl -q --noproxy '*' -fsS --max-time "${CURL_MAX:-15}" "$@"; }
 
   # Secrets (host token, enroll_id) never appear in process arguments: they go
   # through files in this root-only (0700) directory.
-  local tmp; tmp="$(mktemp -d)"
-  # Expand now: the EXIT trap runs after main() returns and `tmp` is out of scope.
+  local tmp; tmp="$(mktemp -d /tmp/tailnod.XXXXXXXX)"  # explicit template: ignore TMPDIR
+  # Expand now (quoted): the EXIT trap runs after main() returns and `tmp` is out of scope.
   # shellcheck disable=SC2064
-  trap "rm -rf -- '$tmp'" EXIT
+  trap "rm -rf -- $(printf '%q' "$tmp")" EXIT
 
   if [[ "$mode" == install ]]; then
     hub -o "$tmp/run" "$HUB_URL/run" || fail "download from the hub failed"
     echo "$RUN_SHA256  $tmp/run" | sha256sum -c --quiet - || fail "client checksum mismatch; refusing to install"
     install -d -o root -g root -m 0755 "$LIBEXEC" "$ETC"
     install -o root -g root -m 0755 "$tmp/run" "$LIBEXEC/run"
-    printf '#!/bin/sh\ncase "${1:-}" in -h|--help) exec /usr/bin/python3 -I %s --help ;; esac\nexec sudo -n %s "$@"\n' "$LIBEXEC/run" "$LIBEXEC/run" > "$tmp/wrapper"
+    # shellcheck disable=SC2016  # $@ belongs to the generated wrapper
+    printf '#!/bin/sh\n# Help and usage errors need no sudo.\ncase "${1:-}" in -h|--help|"") exec /usr/bin/python3 -I %s "$@" ;; esac\nexec sudo -n %s "$@"\n' "$LIBEXEC/run" "$LIBEXEC/run" > "$tmp/wrapper"
     install -o root -g root -m 0755 "$tmp/wrapper" "$WRAPPER"
     /usr/bin/python3 -I -c 'import json,sys; print(json.dumps({"hub_ip": sys.argv[1], "hub_port": int(sys.argv[2]), "hub_stable_id": sys.argv[3]}, indent=2))' \
       "$HUB_IP" "$HUB_PORT" "$HUB_STABLE_ID" > "$tmp/client.json"
@@ -95,7 +99,7 @@ main() {
   if [[ -s "$ETC/token" ]]; then
     ( umask 077; printf 'Authorization: Bearer %s\n' "$(cat "$ETC/token")" > "$tmp/auth" )
     local code
-    code="$(curl --noproxy '*' -sS -o /dev/null -w '%{http_code}' --max-time 15 -H @"$tmp/auth" "$HUB_URL/v1/ping" 2>/dev/null)" || code=000
+    code="$(curl -q --noproxy '*' -sS -o /dev/null -w '%{http_code}' --max-time 15 -H @"$tmp/auth" "$HUB_URL/v1/ping" 2>/dev/null)" || code=000
     case "$code" in
       200) say "this host is enrolled. Try: nod id"; return 0 ;;
       401) say "the hub no longer accepts this host's token; enrolling again"; rm -f "$ETC/token" ;;
@@ -109,7 +113,7 @@ main() {
     printf '{"enroll_id":"%s"}' "$enroll_id" > "$tmp/enroll.json"
     printf 'url = "%s/v1/enroll/%s?wait=25"\n' "$HUB_URL" "$enroll_id" > "$tmp/poll.cfg" )
   local resp
-  if ! resp="$(curl --noproxy '*' -sS --max-time 15 -w '\n%{http_code}' -H 'Content-Type: application/json' \
+  if ! resp="$(curl -q --noproxy '*' -sS --max-time 15 -w '\n%{http_code}' -H 'Content-Type: application/json' \
         --data-binary @"$tmp/enroll.json" "$HUB_URL/v1/enroll")"; then
     fail "could not reach the hub"
   fi
@@ -119,7 +123,8 @@ main() {
   local deadline=$((SECONDS + 620)) status token
   while (( SECONDS < deadline )); do
     resp="$(CURL_MAX=40 hub -K "$tmp/poll.cfg" 2>/dev/null)" || { sleep 3; continue; }
-    status="$(printf '%s' "$resp" | /usr/bin/python3 -I -c 'import json,sys; print(json.load(sys.stdin).get("status",""))')"
+    status="$(printf '%s' "$resp" | /usr/bin/python3 -I -c 'import json,sys; print(json.load(sys.stdin).get("status",""))' 2>/dev/null)" \
+      || { sleep 3; continue; }  # a garbled reply is retried, not fatal
     case "$status" in
       pending) continue ;;
       approved)

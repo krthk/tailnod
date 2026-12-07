@@ -247,8 +247,10 @@ class Store:
         """Atomically enforce the per-host open limit and insert. Returns created|limit|duplicate."""
         with self._txn() as db:
             n = db.execute(
-                "SELECT COUNT(*) AS n FROM requests WHERE stable_id=? AND status IN ('pending','approved')",
-                (r["stable_id"],),
+                "SELECT COUNT(*) AS n FROM requests WHERE stable_id=? AND ("
+                " (status='pending' AND expires_at>?) OR"
+                " (status='approved' AND MAX(expires_at, decided_at + ?)>=?))",
+                (r["stable_id"], r["created_at"], START_GRACE, r["created_at"]),
             ).fetchone()["n"]
             if n >= max_open:
                 return "limit"
