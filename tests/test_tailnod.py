@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest import mock
 
@@ -27,6 +28,7 @@ from tailnod import hub as hubmod  # noqa: E402
 from tailnod.hub import BoundedServer, Handler, HTTPError, Hub, HubConfig  # noqa: E402
 from tailnod.store import Store  # noqa: E402
 from tailnod.tailscale import Peer, TailscaleError, parse_whois  # noqa: E402
+from tailnod import telegram as tailnod_telegram  # noqa: E402
 from tailnod.telegram import Bot, TelegramError, _encode  # noqa: E402
 
 APPROVER = 111
@@ -403,6 +405,25 @@ class HubTest(unittest.TestCase):
         self.assertEqual(self.run_client(token, ["sh", "-c", "exit 7"], "a", said=said, verify=verify), 7)
         self.assertEqual(sum("retrying until the request expires" in line for line in said), 1)
         self.assertGreaterEqual(len(verify.calls), 5)  # create, 2 failed polls, poll, started (+ result)
+
+    def test_hub_warns_about_attached_terminal(self):
+        token = self.enroll()
+        rid, status, _ = self.request(token, stdin="tty")
+        self.assertEqual(status, 201)
+        self.assertIn(hubmod.TTY_WARNING, self.store.request(rid)["warnings"])
+        self.assertIn("a terminal is attached", self.bot.sent[-1]["text"])
+        # a client that already sent it does not get it twice
+        rid, _, _ = self.request(token, stdin="tty", warnings=[hubmod.TTY_WARNING])
+        self.assertEqual(self.store.request(rid)["warnings"].count("a terminal is attached"), 1)
+        rid, _, _ = self.request(token, stdin="none")
+        self.assertNotIn("terminal", self.store.request(rid)["warnings"])
+
+    def test_client_hints_tty_after_failure_on_terminal(self):
+        token = self.enroll()
+        said = []
+        with mock.patch.object(client.os, "isatty", lambda fd: True):
+            self.assertEqual(self.run_client(token, ["sh", "-c", "exit 3"], "a", said=said), 3)
+        self.assertTrue(any("use -y or --tty" in line for line in said), said)
 
     def test_client_end_to_end(self):
         token = self.enroll()
@@ -849,12 +870,34 @@ class ClientTest(unittest.TestCase):
         self.assertEqual((cm.exception.code, buf.getvalue().strip()),
                          (0, f"tailnod-hub {tailnod.__version__}"))
 
+    def test_stdin_modes(self):
+        def mode(opt, tty, fifo=False):
+            st = mock.Mock(st_mode=0o010600 if fifo else 0o020620)
+            with mock.patch.object(client.os, "isatty", lambda fd: tty), \
+                 mock.patch.object(client.os, "fstat", lambda fd: st), \
+                 mock.patch.object(client, "say") as said:
+                return client.stdin_mode_for(opt), [c.args[0] for c in said.call_args_list]
+        # a terminal is no longer passed silently
+        self.assertEqual(mode("", tty=True), ("none", []))
+        self.assertEqual(mode("tty", tty=True), ("tty", []))
+        self.assertEqual(mode("stdin", tty=False, fifo=True), ("piped", []))
+        self.assertEqual(mode("", tty=False, fifo=True)[0], "none")
+        self.assertIn("use --stdin", mode("", tty=False, fifo=True)[1][0])
+        for opt, tty in (("tty", False), ("stdin", True)):
+            with self.assertRaises(client.Abort) as cm:
+                mode(opt, tty)
+            self.assertEqual(cm.exception.code, client.EX_USAGE)
+
     def test_parse_args(self):
-        self.assertEqual(client.parse_args(["id"]), ("", 600, False, ["id"]))
+        self.assertEqual(client.parse_args(["id"]), ("", 600, "", ["id"]))
         self.assertEqual(client.parse_args(["--reason", "x", "--ttl", "2m", "--stdin", "--", "rm", "--", "-f"]),
-                         ("x", 120, True, ["rm", "--", "-f"]))
+                         ("x", 120, "stdin", ["rm", "--", "-f"]))
+        self.assertEqual(client.parse_args(["--tty", "visudo"]), ("", 600, "tty", ["visudo"]))
         self.assertEqual(client.parse_args(["--reason=y", "ls", "--reason", "z"]),
-                         ("y", 600, False, ["ls", "--reason", "z"]))
+                         ("y", 600, "", ["ls", "--reason", "z"]))
+        with self.assertRaises(client.Abort) as cm:
+            client.parse_args(["--stdin", "--tty", "id"])
+        self.assertEqual(cm.exception.code, client.EX_USAGE)
         for bad in ([], ["--bogus", "id"], ["--ttl", "5s", "id"], ["--ttl", "2d", "id"], ["--reason"]):
             with self.assertRaises(client.Abort):
                 client.parse_args(bad)
@@ -940,12 +983,44 @@ class TelegramTest(unittest.TestCase):
         self.assertEqual(_encode(True), "true")
         self.assertEqual(_encode({"a": [1]}), '{"a":[1]}')
 
+    def test_send_retries_once_when_unsent(self):
+        import io
+        bot = Bot("123456:SECRETSECRET")
+        ok = io.BytesIO(b'{"ok": true, "result": {"message_id": 7}}')
+        refused = urllib.error.URLError(ConnectionResetError(104, "Connection reset by peer"))
+        with mock.patch("tailnod.telegram.UNSENT_RETRY_DELAY", 0), \
+             mock.patch.object(bot._opener, "open", side_effect=[refused, ok]) as op:
+            self.assertEqual(bot.send(1, "hi"), {"message_id": 7})
+        self.assertEqual(op.call_count, 2)
+        self.assertEqual(op.call_args.kwargs["timeout"], tailnod_telegram.SEND_TIMEOUT)
+        # twice unsent: give up with the cause
+        with mock.patch("tailnod.telegram.UNSENT_RETRY_DELAY", 0), \
+             mock.patch.object(bot._opener, "open", side_effect=[refused, refused]) as op:
+            with self.assertRaises(TelegramError) as cm:
+                bot.send(1, "hi")
+        self.assertEqual(op.call_count, 2)
+        self.assertIn("ConnectionResetError", cm.exception.description)
+        # a timeout after sending may have been delivered: no retry, no duplicate message
+        with mock.patch.object(bot._opener, "open", side_effect=[TimeoutError("timed out")]) as op:
+            with self.assertRaises(TelegramError):
+                bot.send(1, "hi")
+        self.assertEqual(op.call_count, 1)
+        # other methods are not retried here (the poller and edit worker have their own retries)
+        with mock.patch.object(bot._opener, "open", side_effect=[refused]) as op:
+            with self.assertRaises(TelegramError):
+                bot.call("getUpdates")
+        self.assertEqual(op.call_count, 1)
+
     def test_errors_hide_token(self):
         bot = Bot("123456:SECRETSECRET", api_base="http://127.0.0.1:1")
         with self.assertRaises(TelegramError) as cm:
             bot.call("getMe", timeout=2)
         self.assertNotIn("SECRET", str(cm.exception))
         self.assertNotIn("SECRET", repr(bot))
+        self.assertIn("URLError(ConnectionRefusedError", cm.exception.description)  # the cause is logged
+        leaky = urllib.error.URLError(OSError("bad url https://x/bot123456:SECRETSECRET/getMe"))
+        self.assertNotIn("SECRET", bot._describe(leaky))
+        self.assertEqual(bot._describe(ValueError("https://x/bot123456:SECRETSECRET")), "ValueError")
 
 
 class TailscaleTest(unittest.TestCase):

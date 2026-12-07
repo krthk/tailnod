@@ -39,6 +39,8 @@ MAX_TTL = 3600
 MIN_TTL = 30
 MAX_HANDLERS = 32
 MAX_HANDLERS_PER_PEER = 8
+TTY_WARNING = ("a terminal is attached (--tty): whoever controls it can type input you cannot see; "
+               "approve only if you are at that terminal")
 DEVICE_WATCH_INTERVAL = 10.0  # seconds between checks that the bound interface is still the same
 SIOCGIFCONF = 0x8912
 IFNAMSIZ = 16
@@ -450,6 +452,9 @@ def validate_request(body: dict) -> dict:
     stdin = body.get("stdin")
     if stdin not in ("tty", "none", "piped"):
         raise HTTPError(400, "stdin must be tty, none or piped")
+    if stdin == "tty" and TTY_WARNING not in warnings:
+        # Added here, not trusted to the client: clients before 0.2 passed a terminal silently.
+        warnings = [*warnings, TTY_WARNING]
     real_path = s("real_path", 4096)
     if not real_path.startswith("/"):
         raise HTTPError(400, "real_path must be absolute")

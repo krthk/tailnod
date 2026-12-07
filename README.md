@@ -86,16 +86,18 @@ Works with classic sudo and with sudo-rs (the installer writes one plain
 ## Use
 
 ```bash
-nod [--reason TEXT] [--ttl 10m] [--stdin] [--] COMMAND [ARGS...]
+nod [--reason TEXT] [--ttl 10m] [--stdin | --tty] [--] COMMAND [ARGS...]
 ```
 
 - Requests expire after 10 minutes by default (`--ttl`, at most 1 h). Each
   approval runs the command once.
 - The command runs with a clean root environment in your current directory.
   Pagers are disabled.
-- stdin is passed through only when it's a terminal. For piped input use
-  `--stdin`; the approver is then told that the command reads input they can't
-  see.
+- The command's stdin is `/dev/null` unless you ask: `--stdin` passes piped
+  or redirected input, `--tty` passes your terminal (for prompts, editors and
+  interactive shells). Either way the approver is told that the command reads
+  input they can't see. Without `--tty`, `nod apt upgrade` can't ask
+  "Continue?": use `-y`, or `--tty` if you are at the terminal.
 - There is no shell: pipes, redirects and globs are not interpreted. Write
   files with `… | nod --stdin tee FILE`.
 - Ctrl-C (or SIGTERM) while waiting cancels the request.
@@ -114,7 +116,7 @@ The approval message warns you about:
 - shells, interpreters and wrappers, where the arguments don't show what will
   run;
 - programs or file arguments that you, the user, could change after approval;
-- piped stdin.
+- piped stdin (`--stdin`) or an attached terminal (`--tty`).
 
 Hub administration:
 
@@ -153,11 +155,11 @@ approved.
 - **Files changed after you look.** A command that reads a file your non-root
   user can write (`dpkg -i ./x.deb`, `bash script.sh`) can have that file
   swapped between your reading the request and the command running.
-- **Terminal input.** On a terminal, stdin reaches the command without
-  `--stdin` and without a warning. An agent can create its own
-  pseudo-terminal, so it can feed unseen input to `tee`, `patch`, `crontab -`
-  and the like, or drive an interactive shell or editor. Approve commands that
-  read stdin only if you are at that terminal.
+- **Terminal input.** A terminal reaches the command only with `--tty`, and
+  the message then says so. An agent can create its own pseudo-terminal, so a
+  `--tty` request can carry input you can't see, or drive a shell or editor.
+  Approve `--tty` only if you are at that terminal. (Before 0.2, a terminal
+  was passed silently; the hub now adds the warning even for older clients.)
 - **The warnings are heuristics.** Many tools that run other code (`docker`,
   `rsync -e`, `ssh -o ProxyCommand`, package managers) are not flagged.
   Approving `bash -c …`, an editor or such a tool is approving whatever it turns
@@ -230,9 +232,9 @@ per-call Tailscale check.
 In rough order:
 
 1. **Hidden inputs and heuristic warnings.** An agent can exploit these on its
-   own: pseudo-terminals it creates, files it can rewrite, programs the
-   warning list doesn't know. Judge what a command will read, not only what it
-   says.
+   own: files it can rewrite, programs the warning list doesn't know, and
+   `--tty` requests from a pseudo-terminal it controls. Judge what a command
+   will read, not only what it says.
 2. **The hub machine.** Root or the `tailnod` user there can approve anything
    and controls every later client install and upgrade. Treat it as a machine
    that holds root on every enrolled host.

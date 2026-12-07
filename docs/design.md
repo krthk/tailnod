@@ -1,6 +1,6 @@
 # tailnod design
 
-Status: v3.2, revised after review rounds 1–9 (Gemini 4 Neon); implemented and released (0.1.2). The client command is `nod`.
+Status: v3.2, revised after review rounds 1–10 (Gemini 4 Neon); implemented and released (0.2.0). The client command is `nod`.
 
 ## Goal
 
@@ -40,17 +40,18 @@ except through tailnod.
 - **Data channels outside argv.** Commands that read user-writable files
   (`patch`, `dpkg -i ./x.deb`, `bash ./x.sh`) can have that input changed by the
   agent after approval. The message warns *"user-writable file arguments …"*.
-  stdin is closed off by default: a terminal is passed through, but anything
-  else (pipe, file, socket) is replaced by `/dev/null` unless the requester
-  passes `--stdin`. In that case the message warns that the command reads input
-  the approver can't see. When input really is piped (a pipe or a file) but
-  `--stdin` wasn't given, the client tells the requester it was dropped, so
-  `… | nod tee FILE` can't silently truncate FILE. This is a usability
-  default, not a hard control: an agent that allocates its own pseudo-terminal
-  looks like a terminal.
-- **Interactive programs.** An interactive program run on a terminal the agent
-  controls can be driven by keystrokes. Pagers are disabled. Approve
-  interactive shells and editors only if you are at the terminal yourself.
+  stdin is closed off by default: it is `/dev/null` unless the requester passes
+  `--stdin` (a pipe or file) or `--tty` (a terminal), and either way the
+  message warns that the command reads input the approver can't see. The hub
+  adds the terminal warning itself for every `tty` request, so a client cannot
+  omit it. Until 0.2 a terminal was passed silently, which an agent could
+  exploit by allocating its own pseudo-terminal. When input really is piped
+  but `--stdin` wasn't given, the client says it was dropped, so
+  `… | nod tee FILE` can't silently truncate FILE; when a command fails with
+  stdin withheld on a terminal, the client suggests `-y` or `--tty`.
+- **Interactive programs.** With `--tty`, an interactive program run on a
+  terminal the agent controls can be driven by keystrokes. Pagers are
+  disabled. Approve `--tty` requests only if you are at the terminal yourself.
 
 **Accepted risks** (single-admin tailnet):
 
@@ -166,7 +167,7 @@ command allowlists or policy languages, replacing `sudo`.
 
 ## Request lifecycle
 
-1. `nod [--reason R] [--ttl 10m] [--stdin] [--] CMD ARGS...`. Option parsing stops at
+1. `nod [--reason R] [--ttl 10m] [--stdin | --tty] [--] CMD ARGS...`. Option parsing stops at
    the first non-option argument, and at most one leading `--` is removed.
 2. The root client:
    - Sets `umask 022` and builds a fresh environment:
@@ -184,7 +185,8 @@ command allowlists or policy languages, replacing `sudo`.
    - Computes warnings (below).
    - Generates a 128-bit request ID and sends
      `POST /v1/requests {id, user, cwd, argv, real_path, reason, ttl, warnings, stdin}`.
-     `stdin` is `tty`, `none` (replaced by `/dev/null`) or `piped` (`--stdin`).
+     `stdin` is `none` (replaced by `/dev/null`, the default), `piped` (`--stdin`,
+     refused on a terminal) or `tty` (`--tty`, refused without one).
      `argv[0]` is `abs_path`.
      `user` comes from `SUDO_USER`.
 3. The hub authenticates the call, checks the pending limit (atomically with the
@@ -252,6 +254,9 @@ effect.
   is a plain `stat`; the client never switches UID.
 - **Piped stdin.** Only when `--stdin` passes non-terminal input: "the command reads piped stdin; its
   content is not shown".
+- **Attached terminal.** Added by the hub for every `--tty` request: "a terminal
+  is attached (--tty): whoever controls it can type input you cannot see;
+  approve only if you are at that terminal".
 
 ## Hub storage
 
@@ -383,3 +388,4 @@ Antigravity CLI in read-only mode.
 | 7 | Fixes for round 6 | Confirmed all targeted findings fixed. Fixed: empty-body POSTs rejected, warnings on non-path arguments containing `/`, a traceback when the read deadline closed a connection, the install one-liner exiting 0 on failure, HEAD bodies, `nod ""` skipping sudo. |
 | 8 | README security section | Fixed: the client verified the hub once per run, not before every call (a mid-wait route change could carry the host token elsewhere). README corrected: token-free endpoints, port 743 bindable with `CAP_NET_BIND_SERVICE`, hub compromise controls later installs and upgrades, pseudo-terminal input, Telegram visibility, enrollment prompts, the TLS trade-off. |
 | 9 | Interface binding (design collaboration) | Designed with the reviewer: `SO_BINDTODEVICE` on the Tailscale interface, found by `SIOCGIFCONF` because `if_nameindex()` needs `AF_NETLINK`, which the unit forbids (confirmed under the unit's restriction); interface index recorded before binding; watchdog with restart on a recreated interface. Tested locally: wrong-interface connections are refused before reaching the server; local connections to the Tailscale address still arrive (the reviewer expected otherwise). Also: `/started` retries for ~15 s to ride out a hub restart, retry state reset per attempt, no sleep after the last attempt, a one-time note while Tailscale is unverifiable. Implementation review: ship; it confirmed the local-delivery reasoning (`rt_iif` of the local route) and the struct layouts. Folded in: no stale-binding report after an intentional stop, Ctrl-C stays responsive during `/started` retries, a clear error on kernels older than 5.7, more tests. |
+| 10 | Hardening suggestions | Adopted: a terminal reaches the command only with `--tty`, and the hub adds the terminal warning itself (closes the silent pseudo-terminal bypass). Deferred to a later release: TLS with a hub key pinned on clients and in the install command; the TLS handshake must run in handler threads under the read deadline, not in the accept loop. |

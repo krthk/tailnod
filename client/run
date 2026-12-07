@@ -3,12 +3,13 @@
 
 This file is the only NOPASSWD sudoers target. It is self-contained, takes no
 configuration from the environment, and has no administrative subcommands.
-Usage (through the wrapper): nod [--reason TEXT] [--ttl 10m] [--stdin] [--] COMMAND [ARGS...]
+Usage (through the wrapper): nod [--reason TEXT] [--ttl 10m] [--stdin | --tty] [--] COMMAND [ARGS...]
 Run `nod --help` for the full user-facing description, including exit codes.
 
-stdin: a terminal is passed through. Anything else (pipe, file, socket) is replaced
-by /dev/null unless --stdin is given, in which case the approver is warned that the
-command reads input they cannot see.
+stdin is /dev/null unless asked for: --stdin passes a pipe or file, --tty passes a
+terminal. Either way the approver is warned that the command reads input they
+cannot see. A terminal is never passed silently: a requester can create its own
+pseudo-terminal and type into it.
 """
 
 from __future__ import annotations
@@ -25,7 +26,7 @@ import sys
 import time
 
 # Keep in step with tailnod/__init__.py (a test checks this).
-VERSION = "0.1.2"
+VERSION = "0.2.0"
 CONFIG_PATH = "/etc/tailnod/client.json"
 TOKEN_PATH = "/etc/tailnod/token"
 SECURE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -33,6 +34,7 @@ DEFAULT_TTL = 600
 MAX_TTL = 3600
 MIN_TTL = 30
 WAIT = 25
+REQUEST_TIMEOUT = 30  # the hub posts to Telegram (up to 2 x 8 s) before answering
 START_RETRY_DELAYS = (1, 2, 4, 8)  # seconds between /started attempts (~15 s: a hub restart takes ~5 s)
 USER_RE = re.compile(r"^[a-z_][a-z0-9_.-]{0,31}\$?$")
 TERM_RE = re.compile(r"^[A-Za-z0-9_.+-]{1,64}$")
@@ -42,7 +44,7 @@ SHELLISH = re.compile(
     r"tclsh[0-9.]*|nsenter|chroot|systemd-run|unshare|watch|nohup|timeout|nice|ionice|setsid|stdbuf|"
     r"strace|ltrace|gdb|vi|vim|nvim|nano|emacs|less|more|man|git|script|tmux|screen|sed)$"
 )
-USAGE = "usage: nod [--reason TEXT] [--ttl DURATION] [--stdin] [--] COMMAND [ARGS...]"
+USAGE = "usage: nod [-r REASON] [--ttl DURATION] [--stdin | --tty] [--] COMMAND [ARGS...]"
 
 # nod's own outcomes use sysexits-style codes so they can be told apart from the
 # command's exit status. Each is announced by a "nod: ..." line on stderr.
@@ -66,6 +68,9 @@ Options:
                      (default {DEFAULT_TTL // 60}m, min {MIN_TTL}s, max {MAX_TTL // 60}m).
   --stdin            pass piped or redirected stdin to the command. The
                      approver is warned that it reads input they cannot see.
+  --tty              pass your terminal to the command, for prompts, editors
+                     and interactive shells. The approver is warned that
+                     whoever controls the terminal can type unseen input.
   --                 end of options; everything after it is the command.
   -h, --help         show this help (works without sudo or enrollment).
   -V, --version      print the client version (works without sudo).
@@ -81,14 +86,15 @@ How the command runs:
     Your PATH and environment are NOT passed: the command gets a clean root
     environment (HOME=/root, LANG=C.UTF-8, TERM, pagers off). If it needs a
     variable, use `env VAR=x CMD` and say why in the reason.
-  - stdin: a terminal is passed through. Anything else (pipe, file, socket) is
-    replaced by /dev/null unless --stdin is given; `nod tee FILE` without
-    --stdin would empty FILE.
+  - stdin is /dev/null unless you pass --stdin (pipe or file) or --tty
+    (terminal). `nod tee FILE` without --stdin would empty FILE, and
+    `nod apt upgrade` cannot ask "Continue?" without --tty (or use -y).
   - stdout and stderr go straight through. nod's own messages are on stderr,
     prefixed "nod:". "nod: approved; running" marks the point after which
     the exit status is the command's own.
   - The approver is warned about shells and interpreters, programs or path
-    arguments the requesting user could modify, and piped stdin.
+    arguments the requesting user could modify, and stdin or a terminal
+    passed to the command.
 
 Exit status:
   0-255  the command's own status, once "nod: approved; running" is printed
@@ -111,14 +117,15 @@ For agents and scripts:
   - On {EX_NOPERM}, stop and report; never resubmit the same command. On {EX_TEMPFAIL}, ask
     the user before trying again. On {EX_UNAVAILABLE} or {EX_CONFIG}, report the problem.
   - At most 3 requests per host may wait at once.
-  - Prefer non-interactive commands and flags (-y, --no-pager); editors and
-    interactive shells need a terminal and get extra scrutiny.
+  - Prefer non-interactive commands and flags (-y, --no-pager). Do not use
+    --tty: it is for a human at the terminal, and the approver is told so.
 
 Examples:
   nod --reason "restart nginx after config change" systemctl restart nginx
   nod -r "read the failing unit's logs" journalctl -u foo --since -1h --no-pager
   nod --ttl 30m -r "install htop" apt-get install -y htop
   cat new.conf | nod --stdin -r "install reviewed config" tee /etc/foo.conf
+  nod --tty -r "edit sudoers by hand (I am at the terminal)" visudo
 """
 
 
@@ -151,7 +158,7 @@ def parse_duration(text: str) -> int:
 
 
 def parse_args(args: list[str]) -> tuple[str, int, bool, list[str]]:
-    reason, ttl, use_stdin = "", DEFAULT_TTL, False
+    reason, ttl, stdin_opt = "", DEFAULT_TTL, ""
     i = 0
     while i < len(args):
         a = args[i]
@@ -162,8 +169,10 @@ def parse_args(args: list[str]) -> tuple[str, int, bool, list[str]]:
             raise Abort(HELP.rstrip("\n"), 0)
         if a in ("-V", "--version"):
             raise Abort(f"nod {VERSION}", 0)
-        if a == "--stdin":
-            use_stdin = True
+        if a in ("--stdin", "--tty"):
+            if stdin_opt and stdin_opt != a[2:]:
+                raise Abort(f"--stdin and --tty cannot be combined\n{USAGE}", EX_USAGE)
+            stdin_opt = a[2:]
             i += 1
             continue
         if a in ("--reason", "-r", "--ttl"):
@@ -189,7 +198,28 @@ def parse_args(args: list[str]) -> tuple[str, int, bool, list[str]]:
         raise Abort(f"{USAGE}\n(see nod --help)", EX_USAGE)
     if not MIN_TTL <= ttl <= MAX_TTL:
         raise Abort(f"--ttl must be between {MIN_TTL}s and {MAX_TTL // 60}m", EX_USAGE)
-    return reason, ttl, use_stdin, command
+    return reason, ttl, stdin_opt, command
+
+
+def stdin_mode_for(stdin_opt: str) -> str:
+    """none, piped or tty: what the command's stdin will be, checked against fd 0."""
+    on_tty = os.isatty(0)
+    if stdin_opt == "tty":
+        if not on_tty:
+            raise Abort("--tty needs a terminal on stdin; for a pipe or file use --stdin", EX_USAGE)
+        return "tty"
+    if stdin_opt == "stdin":
+        if on_tty:
+            raise Abort("stdin is a terminal: use --tty to give the command interactive input", EX_USAGE)
+        return "piped"
+    if not on_tty:
+        try:
+            mode = os.fstat(0).st_mode
+        except OSError:
+            mode = 0
+        if stat.S_ISFIFO(mode) or stat.S_ISREG(mode):
+            say("note: piped input is NOT passed to the command (it gets /dev/null); use --stdin to pass it")
+    return "none"
 
 
 def resolve(cmd: str, cwd: str) -> str | None:
@@ -495,13 +525,15 @@ def run_approved(hub: Hub, rid: str, argv: list[str], real_path: str, stdin_mode
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, signal.SIG_DFL)
     report_result(hub, rid, code)
+    if code and stdin_mode == "none" and os.isatty(0):
+        say("note: the command got no input (stdin was /dev/null); if it needed to prompt, use -y or --tty")
     return code
 
 
 def main(args: list[str]) -> int:
     os.umask(0o022)
     # Parse first so --help and usage errors work unprivileged (the wrapper runs --help without sudo).
-    reason, ttl, use_stdin, command = parse_args(args)
+    reason, ttl, stdin_opt, command = parse_args(args)
     if os.geteuid() != 0:
         raise Abort("must run through sudo (use the nod command)", EX_CONFIG)
     user = os.environ.get("SUDO_USER", "")
@@ -516,14 +548,7 @@ def main(args: list[str]) -> int:
         raise Abort(f"{command[0]}: command not found on {SECURE_PATH}", 127)
     real_path = os.path.realpath(abs_path)
     argv = [abs_path, *command[1:]]
-    stdin_mode = "tty" if os.isatty(0) else ("piped" if use_stdin else "none")
-    if stdin_mode == "none":
-        try:
-            mode = os.fstat(0).st_mode
-        except OSError:
-            mode = 0
-        if stat.S_ISFIFO(mode) or stat.S_ISREG(mode):
-            say("note: piped input is NOT passed to the command (it gets /dev/null); use --stdin to pass it")
+    stdin_mode = stdin_mode_for(stdin_opt)
     cfg, token = load_config()
     hub = Hub(str(cfg["hub_ip"]), int(cfg["hub_port"]), token, str(cfg["hub_stable_id"]))
     rid = secrets.token_hex(16)
@@ -540,7 +565,7 @@ def main(args: list[str]) -> int:
     created = False
     try:
         try:
-            status, resp = hub.call("POST", "/v1/requests", body)
+            status, resp = hub.call("POST", "/v1/requests", body, timeout=REQUEST_TIMEOUT)
         except HubUnverified:
             raise Abort(f"{UNVERIFIED}; use sudo instead", EX_UNAVAILABLE)
         except (OSError, http.client.HTTPException):

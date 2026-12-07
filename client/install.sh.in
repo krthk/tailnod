@@ -113,7 +113,7 @@ main() {
     printf '{"enroll_id":"%s"}' "$enroll_id" > "$tmp/enroll.json"
     printf 'url = "%s/v1/enroll/%s?wait=25"\n' "$HUB_URL" "$enroll_id" > "$tmp/poll.cfg" )
   local resp
-  if ! resp="$(curl -q --noproxy '*' -sS --max-time 15 -w '\n%{http_code}' -H 'Content-Type: application/json' \
+  if ! resp="$(curl -q --noproxy '*' -sS --max-time 30 -w '\n%{http_code}' -H 'Content-Type: application/json' \
         --data-binary @"$tmp/enroll.json" "$HUB_URL/v1/enroll")"; then
     fail "could not reach the hub"
   fi

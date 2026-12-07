@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.2.0 (2026-12-06)
+
+**Behaviour change:** a terminal is no longer passed to the command
+silently. stdin is `/dev/null` unless you pass `--stdin` (pipe or file) or the
+new `--tty` (terminal). A coding agent could otherwise allocate its own
+pseudo-terminal and feed input the approver never sees.
+
+- `nod --tty`: pass the terminal for prompts, editors and interactive shells.
+  The hub adds a warning to every such request itself, so older clients get
+  it too. `--tty` without a terminal, or `--stdin` on one, is refused (64).
+- When a command fails with stdin withheld on a terminal, `nod` suggests `-y`
+  or `--tty`.
+- Hub: a Telegram message that never left (DNS, connect or TLS failure) is
+  retried once, so a brief network blip no longer fails a request with 69.
+  Network errors from Telegram are logged with their cause (token redacted).
+- Hub to Telegram send timeout 8 s per attempt; the client waits up to 30 s
+  for the hub to create a request, and the installer 30 s to request
+  enrollment.
+
 ## 0.1.2 (2026-12-06)
 
 - The hub's listener is bound to the Tailscale interface (`SO_BINDTODEVICE`):

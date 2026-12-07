@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import http.client
 import json
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Any
 
 API_BASE = "https://api.telegram.org"
+SEND_TIMEOUT = 8.0  # per attempt; two attempts must finish inside the client's request timeout
+UNSENT_RETRY_DELAY = 1.0
 MAX_TEXT = 4096
 
 
@@ -46,12 +49,37 @@ class Bot:
     def __repr__(self) -> str:
         return "Bot(<redacted>)"
 
-    def call(self, method: str, params: dict[str, Any] | None = None, timeout: float = 35.0) -> Any:
+    def _describe(self, e: Exception) -> str:
+        """The error type plus, for network errors, the underlying cause (DNS, reset, TLS...).
+
+        Exception text can embed the request URL, which contains the token: it is
+        redacted, and only the cause of a URLError (a socket or TLS error, not the
+        URL) is ever included.
+        """
+        name = type(e).__name__
+        reason = getattr(e, "reason", None) if isinstance(e, urllib.error.URLError) else None
+        if reason is None:
+            return name
+        detail = f"{type(reason).__name__}: {reason}" if isinstance(reason, BaseException) else str(reason)
+        return f"{name}({detail.replace(self._token, '<token>')[:160]})"
+
+    def call(self, method: str, params: dict[str, Any] | None = None, timeout: float = 35.0,
+             retry_unsent: bool = False) -> Any:
         body = {k: _encode(v) for k, v in (params or {}).items() if v is not None}
         data = urllib.parse.urlencode(body).encode()
         req = urllib.request.Request(f"{self._api_base}/bot{self._token}/{method}", data=data)
         try:
-            with self._opener.open(req, timeout=timeout) as resp:
+            try:
+                resp = self._opener.open(req, timeout=timeout)
+            except urllib.error.URLError as e:
+                # urllib raises URLError (not HTTPError) only while resolving, connecting,
+                # handshaking or sending the request, so Telegram never acted on it and
+                # one retry cannot post a duplicate message.
+                if not retry_unsent or isinstance(e, urllib.error.HTTPError):
+                    raise
+                time.sleep(UNSENT_RETRY_DELAY)
+                resp = self._opener.open(req, timeout=timeout)
+            with resp:
                 payload = json.loads(resp.read())
         except urllib.error.HTTPError as e:
             desc, retry_after = "", None
@@ -63,8 +91,7 @@ class Bot:
                 pass
             raise TelegramError(method, e.code, desc, retry_after) from None
         except (urllib.error.URLError, http.client.HTTPException, json.JSONDecodeError, TimeoutError, OSError, ValueError) as e:
-            # Exception text can embed the request URL (which contains the token); keep only the type.
-            raise TelegramError(method, None, type(e).__name__) from None
+            raise TelegramError(method, None, self._describe(e)) from None
         if not isinstance(payload, dict) or not payload.get("ok"):
             p = payload if isinstance(payload, dict) else {}
             raise TelegramError(
@@ -88,7 +115,7 @@ class Bot:
             params["reply_markup"] = {"inline_keyboard": buttons}
         if reply_to:
             params["reply_parameters"] = {"message_id": reply_to, "allow_sending_without_reply": True}
-        return self.call("sendMessage", params)
+        return self.call("sendMessage", params, timeout=SEND_TIMEOUT, retry_unsent=True)
 
     def edit(self, chat_id: int, message_id: int, text: str, buttons: list[list[dict]] | None = None) -> None:
         """Edit a message; falls back to a reply when the message can no longer be edited."""
