@@ -17,7 +17,8 @@ RestartSec=5
 UMask=0077
 
 NoNewPrivileges=yes
-# Only to bind the privileged port (default 743) on the tailnet address.
+# Only to bind the privileged port (default 743) on the tailnet address. Binding the
+# socket to the Tailscale interface (SO_BINDTODEVICE) needs no capability on Linux 5.7+.
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 ProtectSystem=strict

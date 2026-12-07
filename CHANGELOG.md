@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.2 (2026-12-06)
+
+- The hub's listener is bound to the Tailscale interface (`SO_BINDTODEVICE`):
+  the kernel refuses connections arriving on any other interface, such as a
+  LAN host routing the hub's Tailscale address through its LAN address. A
+  watchdog restarts the hub (through systemd) if tailscaled recreates its
+  interface. The hub now needs Linux 5.7+ and Tailscale's kernel interface
+  (not userspace networking).
+- Client: `/started` retries for about 15 s so an approval survives a hub
+  restart; a one-time note when Tailscale cannot confirm the hub while
+  waiting.
+
 ## 0.1.1 (2026-12-06)
 
 - The client now confirms the hub's Tailscale identity before every call to

@@ -25,7 +25,7 @@ import sys
 import time
 
 # Keep in step with tailnod/__init__.py (a test checks this).
-VERSION = "0.1.1"
+VERSION = "0.1.2"
 CONFIG_PATH = "/etc/tailnod/client.json"
 TOKEN_PATH = "/etc/tailnod/token"
 SECURE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -33,6 +33,7 @@ DEFAULT_TTL = 600
 MAX_TTL = 3600
 MIN_TTL = 30
 WAIT = 25
+START_RETRY_DELAYS = (1, 2, 4, 8)  # seconds between /started attempts (~15 s: a hub restart takes ~5 s)
 USER_RE = re.compile(r"^[a-z_][a-z0-9_.-]{0,31}\$?$")
 TERM_RE = re.compile(r"^[A-Za-z0-9_.+-]{1,64}$")
 SHELLISH = re.compile(
@@ -365,12 +366,16 @@ def verify_hub(cfg: dict) -> None:
 
 def wait_for_decision(hub: Hub, rid: str, expires_at: int) -> str:
     backoff = 1.0
+    told = False
     while True:
         unverified = False
         try:
             status, body = hub.call("GET", f"/v1/requests/{rid}?wait={WAIT}", timeout=WAIT + 10)
         except HubUnverified:
             status, body, unverified = 0, {}, True  # nothing sent; retry (tailscaled may be restarting)
+            if not told:
+                say(f"{UNVERIFIED}; retrying until the request expires (Ctrl-C to cancel)")
+                told = True
         except (OSError, http.client.HTTPException):
             status, body = 0, {}
         if status == 200:
@@ -398,14 +403,15 @@ def cancel(hub: Hub, rid: str) -> None:
 
 
 def report_result(hub: Hub, rid: str, code: int) -> None:
-    for _ in range(3):
+    for attempt in range(3):
         try:
             status, _ = hub.call("POST", f"/v1/requests/{rid}/result", {"exit_code": code})
             if status in (200, 409):
                 return
         except (HubUnverified, OSError, http.client.HTTPException):
             pass
-        time.sleep(1)
+        if attempt < 2:
+            time.sleep(1)
 
 
 def run_approved(hub: Hub, rid: str, argv: list[str], real_path: str, stdin_mode: str) -> int:
@@ -420,19 +426,24 @@ def run_approved(hub: Hub, rid: str, argv: list[str], real_path: str, stdin_mode
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, hold)
     status, body, unverified = 0, {}, False
-    for attempt in range(3):  # /started is idempotent for this host
+    # /started is idempotent for this host; retrying rides out a hub restart,
+    # well inside the hub's start grace.
+    for delay in (*START_RETRY_DELAYS, None):
         if caught:
             break
+        status, body, unverified = 0, {}, False
         try:
             status, body = hub.call("POST", f"/v1/requests/{rid}/started", {})
-            unverified = False
             if status < 500:
                 break
         except HubUnverified:
             unverified = True
         except (OSError, http.client.HTTPException):
-            unverified = False
-        time.sleep(1 + attempt)
+            pass
+        if delay:
+            end = time.monotonic() + delay
+            while not caught and (left := end - time.monotonic()) > 0:  # held signals don't interrupt sleep
+                time.sleep(min(0.2, left))
     if status != 200 or caught:
         for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             signal.signal(sig, signal.SIG_DFL)

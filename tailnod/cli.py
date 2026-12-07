@@ -223,7 +223,7 @@ def tailnet_identity(retry_for: float) -> tuple[str, str, str]:
 
 
 def cmd_serve(args) -> None:
-    from .hub import Hub, HubConfig, log, serve
+    from .hub import Hub, HubConfig, find_bind_device, log, serve
     from .store import Store
 
     if os.geteuid() == 0:
@@ -234,6 +234,10 @@ def cmd_serve(args) -> None:
         die("no CREDENTIALS_DIRECTORY; run the hub through its systemd unit")
     token = read_token(Path(cred_dir) / "bot.token")
     ip, suffix, stable_id = tailnet_identity(retry_for=300)
+    try:
+        bind_device = find_bind_device(ip)
+    except OSError as e:
+        die(str(e))
     state = Path(cfg["state_dir"])
     if not state.is_dir():
         die(f"state directory {state} does not exist (is its filesystem mounted?)")
@@ -246,6 +250,7 @@ def cmd_serve(args) -> None:
             tailnet_suffix=suffix,
             hub_stable_id=stable_id,
             client_dir=LIB_DIR / "client",
+            bind_device=bind_device,
         ),
         store=Store(state / "hub.db"),
         bot=Bot(token),
@@ -257,9 +262,12 @@ def cmd_serve(args) -> None:
 
     signal.signal(signal.SIGTERM, on_term)
     try:
-        serve(hub)
+        rc = serve(hub)
     except KeyboardInterrupt:
         log("hub_signal")
+        return
+    if rc:
+        sys.exit(rc)  # systemd (Restart=always) starts us again, binding the new interface
 
 
 def main(argv: list[str] | None = None) -> None:

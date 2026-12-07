@@ -1,6 +1,6 @@
 # tailnod design
 
-Status: v3.2, revised after review rounds 1–8 (Gemini 4 Neon); implemented and released (0.1.1). The client command is `nod`.
+Status: v3.2, revised after review rounds 1–9 (Gemini 4 Neon); implemented and released (0.1.2). The client command is `nod`.
 
 ## Goal
 
@@ -31,7 +31,7 @@ except through tailnod.
 | T3 | An agent tricks the root helper into accepting a fake approval (proxy variables, Python env injection, spoofed DNS or route) | The helper runs as `python3 -I` with a fresh environment and no proxy handler. It talks only to the pinned hub Tailscale IP, after checking with the local tailscaled, before every call, that this IP belongs to the pinned hub StableID. |
 | T4 | Approving the wrong thing by accident or through deception | Commands are rendered with `shlex.join`. Control, bidi and non-printable characters are made visible. Oversized requests are rejected rather than truncated. Warnings cover hidden inputs (see below). Messages update after a decision, so stale buttons do nothing. |
 | T5 | Other tailnet devices (phones, shared-in nodes) | Every endpoint requires a peer in the hub's own tailnet (exact `<host>.<suffix>` match). Shared-in devices are refused. Requests need enrollment, which needs an explicit approval in Telegram. Only the configured Telegram user, in its private chat, can decide anything. |
-| T6 | Internet or LAN attackers | The hub binds only its Tailscale IPv4 address and has no public endpoint. Telegram is reached outbound over TLS. |
+| T6 | Internet or LAN attackers | The hub binds only its Tailscale IPv4 address, with the socket bound to the Tailscale interface (`SO_BINDTODEVICE`): the kernel refuses connections arriving on any other interface, even from a LAN host that routes the 100.x address through the hub's LAN address. No public endpoint. Telegram is reached outbound over TLS. |
 | T7 | Bot token leakage | The token lives only on the hub, is set from stdin, and reaches the service as a systemd credential. It never appears in arguments, the environment, logs or clients. |
 | T8 | A non-root process on the hub machine impersonates the hub while it is down (restart, crash, boot) and answers "approved" | Clients pin the hub's node, not its process, so the hub listens on a privileged port (default 743) that only root or a process with `CAP_NET_BIND_SERVICE` can bind. The service gets exactly that capability. The client installer is downloaded as root with `curl -q --noproxy '*'`, so user proxy settings and `~/.curlrc` cannot redirect it either. |
 
@@ -88,6 +88,16 @@ command allowlists or policy languages, replacing `sudo`.
   - Has one HTTP listener on the machine's Tailscale IPv4 address, found at
     startup with a retry loop until tailscaled is up. Clients only ever connect
     to the pinned IPv4 address, so no IPv6 listener is needed.
+  - The listener is bound to the interface holding that address (found with
+    `SIOCGIFCONF`, since the unit allows no `AF_NETLINK`; exactly one interface
+    must hold it, so userspace networking fails at startup). `SO_BINDTODEVICE`
+    needs no capability on Linux 5.7+. Local connections on the hub machine
+    still match, because their route's interface is the one that owns the
+    address. The binding is by interface index, and tailscaled recreates its
+    TUN device when it restarts, so a watchdog thread checks every 10 s that
+    the index and address are unchanged. If not, the hub logs
+    `bind_device_changed` and exits 1, and systemd (`Restart=always`) starts it
+    again on the new interface.
   - Runs the only Telegram poller for the bot, plus a sweeper thread.
   - Bounded handler threads (32), 10 s socket timeouts, no keep-alive
     (`Connection: close`) and a 64 KiB body cap.
@@ -372,3 +382,4 @@ Antigravity CLI in read-only mode.
 | 6 | Deployment and whole session | Fixed: hub impersonation through an unprivileged port (moved to 743), user proxy or `~/.curlrc` redirecting the installer download, slow-request slot exhaustion (total read deadline, per-peer cap, authentication before reading bodies), "approved; running" printed before the hub confirmed the start, a signal race at the start, exit codes for revocation and bad local config, warnings for paths created after approval, wrappers missing from the shell list. |
 | 7 | Fixes for round 6 | Confirmed all targeted findings fixed. Fixed: empty-body POSTs rejected, warnings on non-path arguments containing `/`, a traceback when the read deadline closed a connection, the install one-liner exiting 0 on failure, HEAD bodies, `nod ""` skipping sudo. |
 | 8 | README security section | Fixed: the client verified the hub once per run, not before every call (a mid-wait route change could carry the host token elsewhere). README corrected: token-free endpoints, port 743 bindable with `CAP_NET_BIND_SERVICE`, hub compromise controls later installs and upgrades, pseudo-terminal input, Telegram visibility, enrollment prompts, the TLS trade-off. |
+| 9 | Interface binding (design collaboration) | Designed with the reviewer: `SO_BINDTODEVICE` on the Tailscale interface, found by `SIOCGIFCONF` because `if_nameindex()` needs `AF_NETLINK`, which the unit forbids (confirmed under the unit's restriction); interface index recorded before binding; watchdog with restart on a recreated interface. Tested locally: wrong-interface connections are refused before reaching the server; local connections to the Tailscale address still arrive (the reviewer expected otherwise). Also: `/started` retries for ~15 s to ride out a hub restart, retry state reset per attempt, no sleep after the last attempt, a one-time note while Tailscale is unverifiable. Implementation review: ship; it confirmed the local-delivery reasoning (`rt_iif` of the local route) and the struct layouts. Folded in: no stale-binding report after an intentional stop, Ctrl-C stays responsive during `/started` retries, a clear error on kernels older than 5.7, more tests. |

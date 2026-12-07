@@ -35,7 +35,9 @@ per machine. The design, threat model and review history are in
 
 ## Install the hub (once)
 
-On an always-on machine in your tailnet, with Python 3.9+ and Tailscale:
+On an always-on Linux machine in your tailnet, with Python 3.9+, kernel 5.7 or
+later, and Tailscale using its normal kernel interface (not userspace
+networking):
 
 ```bash
 git clone https://github.com/krthk/tailnod && cd tailnod
@@ -47,11 +49,11 @@ sudo tailnod-hub test
 sudo systemctl enable --now tailnod-hub
 ```
 
-The hub listens on TCP 743 on its Tailscale address. The port is deliberately
-below 1024: no non-root process on the hub machine can take it over while the
-hub is restarting and pretend to be the hub. The unit grants the service only
-`CAP_NET_BIND_SERVICE` for this. In your tailnet policy, allow your own devices
-to reach it, for example
+The hub listens on TCP 743 on its Tailscale address, bound to the Tailscale
+interface. The port is deliberately below 1024: no non-root process on the hub
+machine can take it over while the hub is restarting and pretend to be the hub.
+The unit grants the service only `CAP_NET_BIND_SERVICE` for this. In your
+tailnet policy, allow your own devices to reach it, for example
 `{"action": "accept", "src": ["autogroup:member"], "dst": ["tag:yourhub:743"]}`,
 or the equivalent grant.
 
@@ -144,7 +146,7 @@ approved.
 | An agent uses the hub's command API itself: fakes a result, cancels or approves a request | Command calls must come from the enrolled node **and** carry that machine's token, which only root can read. (An agent can still hold connections open and briefly block `nod` on its own machine.) |
 | A local process on the hub machine poses as the hub while it restarts | The hub listens on port 743. With default Linux settings, only root or a process holding `CAP_NET_BIND_SERVICE` can bind it. |
 | An agent tricks you into approving something else (hidden characters, truncation, concealed input) | Control and bidi characters are shown visibly, and oversized requests are refused rather than cut off. Best-effort warnings flag common shells, interpreters and wrappers, programs and path arguments your user could change, and piped stdin. |
-| Other tailnet devices, or LAN and internet attackers, try to submit or approve commands | The hub has no public endpoint and answers only nodes of its own tailnet, not nodes shared in from other tailnets. Command calls need an enrolled host, and enrolling needs a tap in Telegram. Only your Telegram user, in a private chat, can decide. |
+| Other tailnet devices, or LAN and internet attackers, try to submit or approve commands | The hub's listener is bound to the Tailscale interface, so the kernel refuses connections arriving any other way. It has no public endpoint and answers only nodes of its own tailnet, not nodes shared in from other tailnets. Command calls need an enrolled host, and enrolling needs a tap in Telegram. Only your Telegram user, in a private chat, can decide. |
 | The bot token is exposed (process lists, logs, clients) | It lives only on the hub, in a root-only file the service reads through systemd's `LoadCredential=`. It never appears on clients, in command lines, in environment variables or in logs. |
 
 **Warned about, not prevented:**
@@ -187,7 +189,14 @@ Plain HTTP inside Tailscale's WireGuard tunnel, with checks in both directions.
 
 1. **Transport.** WireGuard encrypts and authenticates traffic between the two
    nodes, so it cannot be read or silently changed in transit. The hub listens
-   only on its Tailscale address and has no public endpoint.
+   only on its Tailscale address, and its socket is bound to the Tailscale
+   interface (`SO_BINDTODEVICE`, which needs no extra privilege). The kernel
+   therefore refuses connections arriving on any other interface, such as a
+   LAN host routing the hub's Tailscale address through its LAN address,
+   before they reach the hub. Processes on the hub machine itself can still
+   connect. If Tailscale recreates its interface (when tailscaled restarts),
+   the hub notices within 10 seconds and exits, and systemd restarts it on the
+   new interface.
 2. **The hub checks the caller.** For every HTTP request, the hub asks its own
    Tailscale daemon which node the connection came from (`tailscale whois`)
    and refuses nodes outside its tailnet. Command calls (`/v1/requests…`,

@@ -9,8 +9,11 @@ import ipaddress
 import json
 import queue
 import re
+import array
+import fcntl
 import secrets
 import socket
+import struct
 import threading
 import time
 from dataclasses import dataclass, field
@@ -36,6 +39,10 @@ MAX_TTL = 3600
 MIN_TTL = 30
 MAX_HANDLERS = 32
 MAX_HANDLERS_PER_PEER = 8
+DEVICE_WATCH_INTERVAL = 10.0  # seconds between checks that the bound interface is still the same
+SIOCGIFCONF = 0x8912
+IFNAMSIZ = 16
+IFREQ_SIZE = 40 if struct.calcsize("P") == 8 else 32  # sizeof(struct ifreq) on Linux
 
 
 def log(event: str, **fields: Any) -> None:
@@ -61,6 +68,7 @@ class HubConfig:
     tailnet_suffix: str
     hub_stable_id: str
     client_dir: Path  # holds `run` and `install.sh.in`
+    bind_device: str | None = None  # accept connections only from this interface (SO_BINDTODEVICE)
 
 
 @dataclass
@@ -458,6 +466,60 @@ def validate_request(body: dict) -> dict:
     }
 
 
+# ---- network interfaces ------------------------------------------------------------
+# Plain ioctls on an AF_INET socket: the unit's RestrictAddressFamilies= has no
+# AF_NETLINK, which socket.if_nameindex() would need.
+
+
+def parse_ifconf(buf: bytes) -> list[tuple[str, str]]:
+    """(device, IPv4) pairs from a SIOCGIFCONF buffer; alias labels (eth0:1) map to their device."""
+    out = []
+    for off in range(0, len(buf) - IFREQ_SIZE + 1, IFREQ_SIZE):
+        name = buf[off:off + IFNAMSIZ].split(b"\0", 1)[0].decode("utf-8", "surrogateescape")
+        dev = name.partition(":")[0]
+        family = struct.unpack_from("H", buf, off + IFNAMSIZ)[0]
+        if family == socket.AF_INET and dev:
+            addr = socket.inet_ntoa(buf[off + IFNAMSIZ + 4:off + IFNAMSIZ + 8])
+            out.append((dev, addr))
+    return out
+
+
+def ipv4_interfaces(size: int = 4096) -> list[tuple[str, str]]:
+    """Every (device, IPv4 address) on this host, secondary addresses included."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        while True:
+            buf = array.array("B", bytes(size))
+            addr, _ = buf.buffer_info()
+            ifconf = struct.pack("iP", size, addr)
+            used = struct.unpack("iP", fcntl.ioctl(sock.fileno(), SIOCGIFCONF, ifconf))[0]
+            if used + IFREQ_SIZE <= size or size >= 1 << 20:  # room to spare: nothing was cut off
+                return parse_ifconf(buf.tobytes()[:used])
+            size *= 2
+
+
+def find_bind_device(ip: str, interfaces: Callable[[], list[tuple[str, str]]] = ipv4_interfaces) -> str:
+    devices = sorted({dev for dev, addr in interfaces() if addr == ip})
+    if len(devices) != 1:
+        found = ", ".join(devices) or "none"
+        raise OSError(f"expected exactly one network interface holding {ip}, found {found} "
+                      "(tailscaled must use a kernel TUN device, not userspace networking)")
+    if not 0 < len(devices[0].encode("utf-8", "surrogateescape")) < IFNAMSIZ:
+        raise OSError(f"bad interface name {devices[0]!r}")
+    return devices[0]
+
+
+def check_bind_device(dev: str, ifindex: int, ip: str) -> str | None:
+    """Why the listener's interface binding went stale, or None if it still holds."""
+    try:
+        if socket.if_nametoindex(dev) != ifindex:
+            return "interface was recreated"
+    except OSError:
+        return "interface disappeared"
+    if (dev, ip) not in ipv4_interfaces():
+        return "interface no longer holds the address"
+    return None
+
+
 # ---- HTTP plumbing -----------------------------------------------------------------
 
 
@@ -470,7 +532,26 @@ class BoundedServer(ThreadingHTTPServer):
         self.slots = threading.BoundedSemaphore(MAX_HANDLERS)
         self.per_peer: dict[str, int] = {}
         self.per_peer_lock = threading.Lock()
+        self.bound_ifindex: int | None = None
+        self.stale_binding = ""  # set (before shutdown) when the interface binding went stale
         super().__init__(addr, handler)
+
+    def server_bind(self):
+        # Bound to the Tailscale interface, the kernel refuses connections that
+        # arrive on any other interface (a LAN host routing 100.x via our LAN
+        # address) before they reach this process. Local connections still
+        # arrive: their route's interface is the one owning the address.
+        dev = self.hub.cfg.bind_device
+        if dev:
+            # Index first: if the device is recreated mid-bind, the watchdog sees a mismatch.
+            self.bound_ifindex = socket.if_nametoindex(dev)
+            try:
+                self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, dev.encode("utf-8", "surrogateescape"))
+            except PermissionError:
+                raise OSError(f"cannot bind the listener to {dev} (SO_BINDTODEVICE needs Linux 5.7 or later)") from None
+        super().server_bind()
+        if dev and socket.if_nametoindex(dev) != self.bound_ifindex:
+            raise OSError(f"{dev} was recreated during startup")
 
     def _reject(self, request) -> None:
         try:
@@ -661,16 +742,46 @@ def unprivileged_port_start() -> int:
         return 1024
 
 
-def serve(hub: Hub) -> None:
+def watch_bind_device(server: BoundedServer, hub: Hub, interval: float = DEVICE_WATCH_INTERVAL,
+                      check: Callable[[str, int, str], str | None] = check_bind_device) -> None:
+    """Shut the server down, setting server.stale_binding, if its interface binding goes stale.
+
+    The binding is by interface index. When tailscaled restarts it recreates its
+    TUN device with a new index, and the listener would silently stop receiving.
+    Exiting lets systemd restart the hub, which binds again.
+    """
+    dev, ifindex = hub.cfg.bind_device, server.bound_ifindex
+    if not dev or ifindex is None:
+        return
+    while not hub.stop.wait(interval):
+        try:
+            reason = check(dev, ifindex, hub.cfg.bind_ip)
+        except OSError as e:
+            reason = f"check failed: {e}"
+        if hub.stop.is_set():  # stopping anyway (SIGTERM): not a stale binding
+            return
+        if reason:
+            log("bind_device_changed", device=dev, bind=hub.cfg.bind_ip, reason=reason)
+            server.stale_binding = reason
+            hub.stop.set()
+            server.shutdown()
+            return
+
+
+def serve(hub: Hub) -> int:
+    """Run until stopped; 1 if the interface binding went stale (restart to rebind), else 0."""
     server = BoundedServer((hub.cfg.bind_ip, hub.cfg.port), Handler, hub)
     threads = [
         threading.Thread(target=hub.poller, name="poller", daemon=True),
         threading.Thread(target=hub.sweeper, name="sweeper", daemon=True),
         threading.Thread(target=hub.edit_worker, name="edits", daemon=True),
+        threading.Thread(target=watch_bind_device, args=(server, hub, DEVICE_WATCH_INTERVAL, check_bind_device),
+                         name="device-watch", daemon=True),
     ]
     for t in threads:
         t.start()
-    log("hub_started", bind=f"{hub.cfg.bind_ip}:{hub.cfg.port}", tailnet=hub.cfg.tailnet_suffix)
+    log("hub_started", bind=f"{hub.cfg.bind_ip}:{hub.cfg.port}", device=hub.cfg.bind_device,
+        tailnet=hub.cfg.tailnet_suffix)
     if hub.cfg.port >= unprivileged_port_start():
         log("warning", message=f"port {hub.cfg.port} is unprivileged: a local non-root process could take it "
             "while the hub is down and impersonate it; use a port below 1024 (set-approver --port 743)")
@@ -680,4 +791,5 @@ def serve(hub: Hub) -> None:
         hub.stop.set()
         hub.notify()
         server.server_close()
-        log("hub_stopped")
+        log("hub_stopped", restart=bool(server.stale_binding))
+    return 1 if server.stale_binding else 0

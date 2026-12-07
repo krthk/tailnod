@@ -8,6 +8,8 @@ import importlib.util
 import json
 import os
 import signal
+import struct
+import socket
 import tempfile
 import threading
 import time
@@ -21,6 +23,7 @@ import sys  # noqa: E402
 sys.path.insert(0, str(ROOT))
 
 from tailnod import render  # noqa: E402
+from tailnod import hub as hubmod  # noqa: E402
 from tailnod.hub import BoundedServer, Handler, HTTPError, Hub, HubConfig  # noqa: E402
 from tailnod.store import Store  # noqa: E402
 from tailnod.tailscale import Peer, TailscaleError, parse_whois  # noqa: E402
@@ -384,17 +387,21 @@ class HubTest(unittest.TestCase):
         # Verified for create and the wait poll, then Tailscale "goes away": /started is never sent.
         token = self.enroll()
         verify = self.flaky_verify(lambda n: n > 2)
-        code = self.run_client(token, ["sh", "-c", "exit 7"], "a", verify=verify)
+        with mock.patch.object(client, "START_RETRY_DELAYS", (0.01,) * 4):
+            code = self.run_client(token, ["sh", "-c", "exit 7"], "a", verify=verify)
         self.assertEqual(code[:2], ("abort", client.EX_UNAVAILABLE))
         self.assertIn("nothing ran", code[2])
         self.assertEqual(self.store._all("SELECT status FROM requests")[0]["status"], "approved")
         self.assertEqual(set(verify.calls), {"nodeHUB"})
+        self.assertEqual(len(verify.calls), 2 + 5)  # create, poll, then 5 /started attempts, none sent
 
     def test_client_unverified_mid_wait_recovers(self):
         token = self.enroll()
         self.clock[0] = time.time()  # the client compares expires_at with the real clock
         verify = self.flaky_verify(lambda n: n in (2, 3))
-        self.assertEqual(self.run_client(token, ["sh", "-c", "exit 7"], "a", verify=verify), 7)
+        said = []
+        self.assertEqual(self.run_client(token, ["sh", "-c", "exit 7"], "a", said=said, verify=verify), 7)
+        self.assertEqual(sum("retrying until the request expires" in line for line in said), 1)
         self.assertGreaterEqual(len(verify.calls), 5)  # create, 2 failed polls, poll, started (+ result)
 
     def test_client_end_to_end(self):
@@ -579,6 +586,168 @@ class HubTest(unittest.TestCase):
             self.hub.poller()
         self.assertEqual(self.store.kv_get("tg_offset"), "42")
         self.assertIn("No hosts", self.bot.sent[-1]["text"])
+
+
+class BindDeviceTest(unittest.TestCase):
+    """The listener is bound to the Tailscale interface; connections from elsewhere are refused."""
+
+    def setUp(self):
+        quiet = mock.patch("tailnod.hub.log", lambda *a, **k: None)
+        quiet.start()
+        self.addCleanup(quiet.stop)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def make_hub(self, device):
+        store = Store(Path(self.tmp.name) / f"hub-{device}.db")
+        self.addCleanup(store.close)
+        cfg = HubConfig(APPROVER, APPROVER, "127.0.0.1", 0, SUFFIX, "nodeHUB", Path(self.tmp.name), bind_device=device)
+        return Hub(cfg=cfg, store=store, bot=FakeBot(), whois=lambda ip: HOST_A)
+
+    def serve(self, device):
+        server = BoundedServer(("127.0.0.1", 0), Handler, self.make_hub(device))
+        t = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        t.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server
+
+    def test_parse_ifconf(self):
+        def ifreq(name, family, addr):
+            raw = name.encode().ljust(hubmod.IFNAMSIZ, b"\0") + struct.pack("H", family) + b"\0\0" + socket.inet_aton(addr)
+            return raw.ljust(hubmod.IFREQ_SIZE, b"\0")
+        buf = (ifreq("lo", socket.AF_INET, "127.0.0.1") + ifreq("eth0:1", socket.AF_INET, "10.0.0.9")
+               + ifreq("weird", socket.AF_INET6, "1.2.3.4"))
+        self.assertEqual(hubmod.parse_ifconf(buf), [("lo", "127.0.0.1"), ("eth0", "10.0.0.9")])
+
+    def test_find_bind_device(self):
+        self.assertIn(("lo", "127.0.0.1"), hubmod.ipv4_interfaces())
+        self.assertEqual(hubmod.find_bind_device("127.0.0.1"), "lo")
+        with self.assertRaisesRegex(OSError, "userspace networking"):
+            hubmod.find_bind_device("192.0.2.1")
+        two = lambda: [("a0", "100.64.0.1"), ("b0", "100.64.0.1"), ("a0", "10.0.0.1")]  # noqa: E731
+        with self.assertRaisesRegex(OSError, "a0, b0"):
+            hubmod.find_bind_device("100.64.0.1", two)
+        self.assertEqual(hubmod.find_bind_device("10.0.0.1", two), "a0")
+
+    def test_bound_listener_serves_its_interface(self):
+        server = self.serve("lo")
+        self.assertEqual(server.socket.getsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, 16).rstrip(b"\0"), b"lo")
+        self.assertEqual(server.bound_ifindex, socket.if_nametoindex("lo"))
+        status, _ = client.Hub("127.0.0.1", server.server_address[1], "x" * 64).call("GET", "/v1/ping")
+        self.assertEqual(status, 401)  # reached the handler (no token): the connection was accepted
+
+    def test_bound_listener_refuses_other_interfaces(self):
+        others = sorted({dev for dev, _ in hubmod.ipv4_interfaces() if dev != "lo"})
+        if not others:
+            self.skipTest("no non-loopback IPv4 interface")
+        server = self.serve(others[0])  # connections to 127.0.0.1 arrive on lo, not on this device
+        with self.assertRaises(ConnectionRefusedError):
+            socket.create_connection(server.server_address, timeout=2).close()
+        self.assertEqual(server.per_peer, {})  # never reached the server
+
+    def test_unbound_listener_unchanged(self):
+        server = self.serve(None)
+        self.assertIsNone(server.bound_ifindex)
+        self.assertEqual(server.socket.getsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, 16).rstrip(b"\0"), b"")
+
+    def test_unknown_device_fails_startup(self):
+        with self.assertRaises(OSError):
+            BoundedServer(("127.0.0.1", 0), Handler, self.make_hub("nosuchdev0"))
+
+    def test_watchdog_shuts_down_on_stale_binding(self):
+        server = self.serve("lo")
+        hub = server.hub
+        results = iter([None, None, "interface was recreated"])
+        seen = []
+
+        def check(dev, ifindex, ip):
+            seen.append((dev, ifindex, ip))
+            return next(results)
+
+        t = threading.Thread(target=hubmod.watch_bind_device, args=(server, hub, 0.02, check))
+        t.start()
+        t.join(5)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(server.stale_binding, "interface was recreated")
+        self.assertTrue(hub.stop.is_set())
+        self.assertEqual(seen[0], ("lo", socket.if_nametoindex("lo"), "127.0.0.1"))
+
+    def test_watchdog_quiet_while_binding_holds(self):
+        server = self.serve("lo")
+        hub = server.hub
+        t = threading.Thread(target=hubmod.watch_bind_device, args=(server, hub, 0.02, lambda *a: None))
+        t.start()
+        time.sleep(0.2)
+        hub.stop.set()
+        t.join(2)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(server.stale_binding, "")
+
+    def run_serve(self, check):
+        """serve() with a fast watchdog; stops it after 0.3 s unless the watchdog did first."""
+        hub = self.make_hub("lo")
+        hub.poller = hub.sweeper = lambda: None  # no Telegram here
+        servers = []
+
+        class Capture(hubmod.BoundedServer):
+            def __init__(self, *a, **k):
+                super().__init__(*a, **k)
+                servers.append(self)
+
+        def stop_later():
+            if not hub.stop.wait(0.3) and servers:
+                servers[0].shutdown()
+
+        with mock.patch.multiple(hubmod, DEVICE_WATCH_INTERVAL=0.02, check_bind_device=check, BoundedServer=Capture):
+            threading.Thread(target=stop_later, daemon=True).start()
+            return hubmod.serve(hub)
+
+    def test_serve_exit_code(self):
+        self.assertEqual(self.run_serve(lambda *a: "interface was recreated"), 1)  # systemd restarts us
+        self.assertEqual(self.run_serve(lambda *a: None), 0)
+
+    def test_ipv4_interfaces_grows_its_buffer(self):
+        self.assertEqual(hubmod.ipv4_interfaces(size=hubmod.IFREQ_SIZE), hubmod.ipv4_interfaces())
+
+    def test_local_connection_to_own_address_still_arrives(self):
+        # nod on the hub machine: a local connect to the interface's own address
+        # matches a socket bound to that interface (not lo).
+        others = sorted((dev, ip) for dev, ip in hubmod.ipv4_interfaces() if dev != "lo")
+        if not others:
+            self.skipTest("no non-loopback IPv4 interface")
+        dev, ip = others[0]
+        sock = socket.socket()
+        self.addCleanup(sock.close)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, dev.encode())
+        sock.bind((ip, 0))
+        sock.listen()
+        socket.create_connection(sock.getsockname(), timeout=2).close()
+
+    def test_watchdog_treats_check_errors_as_stale(self):
+        server = self.serve("lo")
+
+        def check(*a):
+            raise OSError("ioctl failed")
+        hubmod.watch_bind_device(server, server.hub, 0.02, check)
+        self.assertEqual(server.stale_binding, "check failed: ioctl failed")
+
+    def test_watchdog_ignores_result_after_stop(self):
+        server = self.serve("lo")
+        hub = server.hub
+
+        def check(*a):
+            hub.stop.set()  # SIGTERM arrives while the check runs
+            return "interface disappeared"
+        hubmod.watch_bind_device(server, hub, 0.02, check)
+        self.assertEqual(server.stale_binding, "")
+
+    def test_check_bind_device(self):
+        lo = socket.if_nametoindex("lo")
+        self.assertIsNone(hubmod.check_bind_device("lo", lo, "127.0.0.1"))
+        self.assertEqual(hubmod.check_bind_device("lo", lo + 999, "127.0.0.1"), "interface was recreated")
+        self.assertEqual(hubmod.check_bind_device("nosuchdev0", lo, "127.0.0.1"), "interface disappeared")
+        self.assertEqual(hubmod.check_bind_device("lo", lo, "192.0.2.1"), "interface no longer holds the address")
 
 
 class StoreTest(unittest.TestCase):
