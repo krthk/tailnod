@@ -24,6 +24,8 @@ import subprocess
 import sys
 import time
 
+# Keep in step with tailnod/__init__.py (a test checks this).
+VERSION = "0.1.0"
 CONFIG_PATH = "/etc/tailnod/client.json"
 TOKEN_PATH = "/etc/tailnod/token"
 SECURE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -65,6 +67,7 @@ Options:
                      approver is warned that it reads input they cannot see.
   --                 end of options; everything after it is the command.
   -h, --help         show this help (works without sudo or enrollment).
+  -V, --version      print the client version (works without sudo).
 
 How the command runs:
   - Directly via exec, as root, in the current directory. There is NO shell:
@@ -152,6 +155,8 @@ def parse_args(args: list[str]) -> tuple[str, int, bool, list[str]]:
             break
         if a in ("-h", "--help"):
             raise Abort(HELP.rstrip("\n"), 0)
+        if a in ("-V", "--version"):
+            raise Abort(f"nod {VERSION}", 0)
         if a == "--stdin":
             use_stdin = True
             i += 1

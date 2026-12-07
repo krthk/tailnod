@@ -104,7 +104,7 @@ nod [--reason TEXT] [--ttl 10m] [--stdin] [--] COMMAND [ARGS...]
   or revoked, or bad local config, `127` command not found (nothing was sent),
   `130` cancelled.
 
-`nod --help` (works without sudo) has the full reference, including guidance
+`nod --help` and `nod --version` work without sudo. The help has the full reference, including guidance
 for coding agents: give a specific `--reason`, allow a tool timeout longer than
 the TTL, and never resubmit a rejected command.
 
@@ -154,7 +154,9 @@ python3 -m unittest discover -s tests -v
 shellcheck -s bash client/install.sh.in install-hub.sh
 ```
 
-Python standard library only.
+Python standard library only. The version lives in `tailnod/__init__.py` and
+`client/run` (a test keeps them equal); `tailnod-hub --version` and
+`nod --version` print it. Changes are listed in [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 

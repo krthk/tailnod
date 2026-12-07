@@ -13,7 +13,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import tailscale
+from . import __version__, tailscale
 from .telegram import Bot, TelegramError
 
 CONFIG_DIR = Path("/etc/tailnod-hub")
@@ -264,6 +264,7 @@ def cmd_serve(args) -> None:
 
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(prog="tailnod-hub", description="Telegram approval hub for tailnet sudo requests")
+    p.add_argument("-V", "--version", action="version", version=f"tailnod-hub {__version__}")
     sp = p.add_subparsers(dest="cmd", required=True)
     sp.add_parser("serve", help="run the hub (used by systemd)").set_defaults(func=cmd_serve)
     sp.add_parser("set-token", help="store the bot token, read from stdin").set_defaults(func=cmd_set_token)

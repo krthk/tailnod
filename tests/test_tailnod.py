@@ -597,6 +597,45 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(client.parse_args(["--", "ls", "-h"])[3], ["ls", "-h"])
         self.assertEqual(client.parse_args(["ls", "-h"])[3], ["ls", "-h"])
 
+    def test_version(self):
+        import tailnod
+        self.assertEqual(client.VERSION, tailnod.__version__)
+        for flag in ("--version", "-V"):
+            with self.assertRaises(client.Abort) as cm:
+                client.main([flag])  # works unprivileged
+            self.assertEqual((cm.exception.code, str(cm.exception)), (0, f"nod {tailnod.__version__}"))
+        # after the command name, --version belongs to the command
+        self.assertEqual(client.parse_args(["ls", "--version"])[3], ["ls", "--version"])
+
+    def test_wrapper_runs_help_and_version_without_sudo(self):
+        import re
+        import subprocess
+        src = (ROOT / "client" / "install.sh.in").read_text()
+        fmt = re.search(r"printf '(#!/bin/sh.*?)' \"\$LIBEXEC/run\"", src).group(1)
+        run = str(ROOT / "client" / "run")
+        with tempfile.TemporaryDirectory() as d:
+            wrapper = Path(d) / "nod"
+            wrapper.write_bytes(subprocess.run(["printf", fmt, run, run, run], check=True,
+                                               capture_output=True).stdout)
+            for flag in ("--version", "-V"):
+                out = subprocess.run(["sh", str(wrapper), flag], capture_output=True, text=True, timeout=10)
+                self.assertEqual((out.returncode, out.stdout.strip()), (0, f"nod {client.VERSION}"))
+            out = subprocess.run(["sh", str(wrapper), "--help"], capture_output=True, text=True, timeout=10)
+            self.assertEqual(out.returncode, 0)
+            self.assertIn("--version", out.stdout)
+            self.assertIn("exec sudo -n", wrapper.read_text())
+
+    def test_hub_cli_version(self):
+        import contextlib
+        import io
+        import tailnod
+        from tailnod import cli
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), self.assertRaises(SystemExit) as cm:
+            cli.main(["--version"])
+        self.assertEqual((cm.exception.code, buf.getvalue().strip()),
+                         (0, f"tailnod-hub {tailnod.__version__}"))
+
     def test_parse_args(self):
         self.assertEqual(client.parse_args(["id"]), ("", 600, False, ["id"]))
         self.assertEqual(client.parse_args(["--reason", "x", "--ttl", "2m", "--stdin", "--", "rm", "--", "-f"]),
@@ -641,7 +680,7 @@ class ClientTest(unittest.TestCase):
         self.assertFalse(client.user_writable("/etc/tailnod-test-does-not-exist/x.conf"))
         with tempfile.TemporaryDirectory() as d:
             (Path(d) / "sub").mkdir()
-            not_paths = ["bigpool/appdata/foo", "100.64.0.0/10", "https://example.com/x", "ghcr.io/org/img"]
+            not_paths = ["tank/appdata/foo", "100.64.0.0/10", "https://example.com/x", "ghcr.io/org/img"]
             w = client.compute_warnings(["/usr/sbin/zfs", "list", *not_paths], "/usr/sbin/zfs", d, "none")
             self.assertEqual(w, [])
             w = client.compute_warnings(["/usr/bin/cp", "/etc/hostname", "sub/new.conf", "./x"], "/usr/bin/cp", d, "none")

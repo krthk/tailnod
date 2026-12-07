@@ -1,6 +1,6 @@
 # tailnod design
 
-Status: v3.2, revised after review rounds 1–7 (Gemini 4 Neon); implemented and deployed. The client command is `nod`.
+Status: v3.2, revised after review rounds 1–7 (Gemini 4 Neon); implemented and released as tailnod 0.1.0. The client command is `nod`.
 
 ## Goal
 

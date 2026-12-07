@@ -75,7 +75,7 @@ main() {
     install -d -o root -g root -m 0755 "$LIBEXEC" "$ETC"
     install -o root -g root -m 0755 "$tmp/run" "$LIBEXEC/run"
     # shellcheck disable=SC2016  # $@ belongs to the generated wrapper
-    printf '#!/bin/sh\n# Help and usage errors need no sudo.\n[ "$#" -gt 0 ] || exec /usr/bin/python3 -I %s\ncase "$1" in -h|--help) exec /usr/bin/python3 -I %s --help ;; esac\nexec sudo -n %s "$@"\n' "$LIBEXEC/run" "$LIBEXEC/run" "$LIBEXEC/run" > "$tmp/wrapper"
+    printf '#!/bin/sh\n# Help and usage errors need no sudo.\n[ "$#" -gt 0 ] || exec /usr/bin/python3 -I %s\ncase "$1" in -h|--help|-V|--version) exec /usr/bin/python3 -I %s "$1" ;; esac\nexec sudo -n %s "$@"\n' "$LIBEXEC/run" "$LIBEXEC/run" "$LIBEXEC/run" > "$tmp/wrapper"
     install -o root -g root -m 0755 "$tmp/wrapper" "$WRAPPER"
     /usr/bin/python3 -I -c 'import json,sys; print(json.dumps({"hub_ip": sys.argv[1], "hub_port": int(sys.argv[2]), "hub_stable_id": sys.argv[3]}, indent=2))' \
       "$HUB_IP" "$HUB_PORT" "$HUB_STABLE_ID" > "$tmp/client.json"

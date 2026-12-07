@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import parse_qs, urlsplit
 
-from . import render
+from . import __version__, render
 from .store import START_GRACE, Store
 from .tailscale import Peer, TailscaleError
 from .telegram import Bot, TelegramError
@@ -518,7 +518,7 @@ class Handler(BaseHTTPRequestHandler):
     server: BoundedServer
     protocol_version = "HTTP/1.1"
     timeout = 10  # socket timeout per read; long-polls wait in the hub, not on the socket
-    server_version = "tailnod-hub"
+    server_version = f"tailnod-hub/{__version__}"
     sys_version = ""
 
     def log_message(self, fmt, *args):  # quiet; state changes are logged by the hub
